@@ -334,8 +334,14 @@ test('contract selection rejects a non-owned application', async () => {
   expect(mockPrisma.contract.create).not.toHaveBeenCalled();
 });
 
-test('a cancelled contract is historical in the employer list and does not block a replacement applicant', async () => {
+test('an archived cancelled Contract Job ignores an unrelated employer orphan payment in the list and selection', async () => {
   const cancelled = cancelledContractRecord();
+  cancelled.employerArchivedAt = new Date('2026-10-11T12:00:00.000Z');
+  mockPrisma.payment.findFirst.mockImplementation(async ({ where }) => (
+    where.OR?.some((condition) => condition.userId === employerId)
+      ? { id: 'unrelated-orphan-payment' }
+      : null
+  ));
   mockPrisma.application.findMany.mockResolvedValue([{
     id: applicationId,
     jobId,
@@ -364,6 +370,14 @@ test('a cancelled contract is historical in the employer list and does not block
     contractStatus: 'CANCELLED',
     blocksSelection: false,
     availableActions: { cancel: false },
+  });
+  expect(mockPrisma.payment.findFirst).toHaveBeenCalledWith({
+    where: { OR: [
+      { metadata: { path: ['contractId'], equals: contractId } },
+      { providerReference: { startsWith: `leamjobs_${contractId}_` } },
+      { escrowId },
+    ] },
+    select: { id: true },
   });
 
   const replacementApplicationId = secondApplicationId;
@@ -413,8 +427,14 @@ test('a cancelled contract is historical in the employer list and does not block
 
 test('a cancelled freelance selection permits a separate replacement contract', async () => {
   const cancelled = cancelledContractRecord();
+  cancelled.employerArchivedAt = new Date('2026-10-11T12:00:00.000Z');
   cancelled.type = 'FREELANCE_PROJECT';
   cancelled.job = { ...cancelled.job, jobType: 'FREELANCE_PROJECT', engagementType: 'FREELANCE' };
+  mockPrisma.payment.findFirst.mockImplementation(async ({ where }) => (
+    where.OR?.some((condition) => condition.userId === employerId)
+      ? { id: 'unrelated-orphan-payment' }
+      : null
+  ));
   const replacementSeekerId = '33333333-3333-4333-8333-333333333334';
   const newContractId = 'cccccccc-cccc-4ccc-8ccc-ccccccccccce';
   mockPrisma.application.findFirst
@@ -469,6 +489,95 @@ test('a cancelled freelance selection permits a separate replacement contract', 
   }));
   expect(newContractId).not.toBe(cancelled.id);
   expect(mockPrisma.contract.update).not.toHaveBeenCalled();
+  expect(mockPrisma.payment.findFirst).toHaveBeenCalledWith({
+    where: { OR: [
+      { metadata: { path: ['contractId'], equals: contractId } },
+      { providerReference: { startsWith: `leamjobs_${contractId}_` } },
+      { escrowId },
+    ] },
+    select: { id: true },
+  });
+});
+
+test.each([
+  ['contract metadata', { metadata: { path: ['contractId'], equals: contractId } }],
+  ['escrow relationship', { escrowId }],
+])('a cancelled Contract Job with a linked %s payment still blocks replacement selection', async (_label, paymentWhere) => {
+  const cancelled = cancelledContractRecord();
+  mockPrisma.application.findFirst.mockResolvedValueOnce(contractJobApplication({
+    id: secondApplicationId,
+    selectedSeekerId: '33333333-3333-4333-8333-333333333334',
+  }));
+  mockPrisma.contract.findMany.mockResolvedValueOnce([cancelled]);
+  mockPrisma.payment.findFirst.mockResolvedValueOnce({ id: 'linked-payment' });
+
+  await expect(selectContractJobApplication(employerId, jobId, secondApplicationId))
+    .rejects.toMatchObject({ status: 409 });
+
+  const queriedPaymentHistory = mockPrisma.payment.findFirst.mock.calls[0][0].where.OR;
+  expect(queriedPaymentHistory).toContainEqual(paymentWhere);
+  expect(mockPrisma.contract.create).not.toHaveBeenCalled();
+});
+
+test.each([
+  ['unsafe escrow status', (contract) => {
+    contract.freelanceDetails.escrow.status = 'UNFUNDED';
+    contract.freelanceDetails.escrow.cancelledAt = null;
+  }],
+  ['contract dispute', (contract) => { contract.disputes = [{ id: 'dispute-1' }]; }],
+  ['contract ledger activity', (contract) => { contract.ledgerEntries = [{ id: 'ledger-1' }]; }],
+])('a cancelled Contract Job with %s still blocks replacement selection', async (_label, makeUnsafe) => {
+  const cancelled = cancelledContractRecord();
+  makeUnsafe(cancelled);
+  mockPrisma.application.findFirst.mockResolvedValueOnce(contractJobApplication({
+    id: secondApplicationId,
+    selectedSeekerId: '33333333-3333-4333-8333-333333333334',
+  }));
+  mockPrisma.contract.findMany.mockResolvedValueOnce([cancelled]);
+  if (cancelled.disputes.length) mockPrisma.dispute.findFirst.mockResolvedValueOnce({ id: 'dispute-1' });
+  if (cancelled.ledgerEntries.length) mockPrisma.financialLedgerEntry.findFirst.mockResolvedValueOnce({ id: 'ledger-1' });
+
+  await expect(selectContractJobApplication(employerId, jobId, secondApplicationId))
+    .rejects.toMatchObject({ status: 409 });
+
+  expect(mockPrisma.contract.create).not.toHaveBeenCalled();
+});
+
+test('a cancelled Freelance Job with linked escrow payment history blocks replacement selection', async () => {
+  const cancelled = cancelledContractRecord();
+  cancelled.type = 'FREELANCE_PROJECT';
+  cancelled.job = { ...cancelled.job, jobType: 'FREELANCE_PROJECT', engagementType: 'FREELANCE' };
+  mockPrisma.application.findFirst
+    .mockResolvedValueOnce({
+      id: secondApplicationId,
+      contract: null,
+      job: { jobType: 'FREELANCE_PROJECT', engagementType: 'FREELANCE' },
+    })
+    .mockResolvedValueOnce({
+      id: secondApplicationId,
+      jobId,
+      seekerId: '33333333-3333-4333-8333-333333333334',
+      status: 'APPLIED',
+      contract: null,
+      seeker: { id: '33333333-3333-4333-8333-333333333334' },
+      job: {
+        id: jobId,
+        employerId,
+        jobType: 'FREELANCE_PROJECT',
+        engagementType: 'FREELANCE',
+        status: 'APPROVED',
+        freelanceCompensation: { projectAmount: new Prisma.Decimal('500000.00'), currency: 'NGN' },
+      },
+    })
+    .mockResolvedValueOnce(null);
+  mockPrisma.contract.findMany.mockResolvedValueOnce([cancelled]);
+  mockPrisma.payment.findFirst.mockResolvedValueOnce({ id: 'escrow-linked-payment' });
+
+  await expect(updateEmployerApplicationStatus(employerId, jobId, secondApplicationId, 'ACCEPTED'))
+    .rejects.toMatchObject({ status: 409 });
+
+  expect(mockPrisma.payment.findFirst.mock.calls[0][0].where.OR).toContainEqual({ escrowId });
+  expect(mockPrisma.contract.create).not.toHaveBeenCalled();
 });
 
 test('second Contract Job candidate selection fails before creating another engagement', async () => {

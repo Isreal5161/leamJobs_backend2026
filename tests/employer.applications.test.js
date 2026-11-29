@@ -131,7 +131,12 @@ const conversation = (overrides = {}) => ({
 
 beforeEach(() => {
   jest.clearAllMocks();
-  mockPrisma.user.findUnique.mockResolvedValue({ isActive: true, role: 'EMPLOYER' });
+  mockPrisma.user.findUnique.mockResolvedValue({
+    isActive: true,
+    role: 'EMPLOYER',
+    phone: '+2348012345678',
+    employerProfile: { companyName: 'Employer A' },
+  });
   mockPrisma.$queryRaw.mockResolvedValue([]);
   mockPrisma.application.findMany.mockResolvedValue([]);
   mockPrisma.application.count.mockResolvedValue(0);

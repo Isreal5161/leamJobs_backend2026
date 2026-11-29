@@ -251,7 +251,7 @@ const hasPendingContractWebhook = (client, contractId) => client.providerWebhook
   select: { id: true },
 });
 
-export const hasNoContractFinancialHistory = async (client, contractId, escrowId = null, employerId = null) => {
+const hasContractFinancialHistory = async (client, contractId, escrowId = null) => {
   const providerReferencePrefix = `leamjobs_${contractId}_`;
   const [payments, ledgerEntry, dispute, financialAuditLog] = await Promise.all([
     client.payment.findFirst({
@@ -260,7 +260,6 @@ export const hasNoContractFinancialHistory = async (client, contractId, escrowId
           { metadata: { path: ['contractId'], equals: contractId } },
           { providerReference: { startsWith: providerReferencePrefix } },
           ...(escrowId ? [{ escrowId }] : []),
-          ...(employerId ? [{ userId: employerId, paymentType: 'CONTRACT_FUNDING', escrowId: null }] : []),
         ],
       },
       select: { id: true },
@@ -282,7 +281,19 @@ export const hasNoContractFinancialHistory = async (client, contractId, escrowId
       select: { id: true },
     }),
   ]);
-  return !payments && !ledgerEntry && !dispute && !financialAuditLog;
+  return Boolean(payments || ledgerEntry || dispute || financialAuditLog);
+};
+
+export const hasNoContractFinancialHistory = async (client, contractId, escrowId = null, employerId = null) => {
+  const contractHasFinancialHistory = await hasContractFinancialHistory(client, contractId, escrowId);
+  if (contractHasFinancialHistory) return false;
+  if (!employerId) return true;
+
+  const unlinkedEmployerFundingPayment = await client.payment.findFirst({
+    where: { userId: employerId, paymentType: 'CONTRACT_FUNDING', escrowId: null },
+    select: { id: true },
+  });
+  return !unlinkedEmployerFundingPayment;
 };
 
 const hasUnfundedCancellationLifecycle = (contract) => (
@@ -341,7 +352,7 @@ export const isSafelyCancelledContract = async (client, contract) => {
     && (!escrow || (escrow.status === 'CANCELLED' && Boolean(escrow.cancelledAt)))
     && !escrowHasFinancialActivity(escrow);
   return validLifecycle
-    && await hasNoContractFinancialHistory(client, contract.id, escrow?.id, contract.employerId);
+    && !(await hasContractFinancialHistory(client, contract.id, escrow?.id));
 };
 
 export const canReapplyAfterCancelledContracts = async (client, applications) => {

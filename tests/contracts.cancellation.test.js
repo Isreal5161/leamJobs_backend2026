@@ -114,7 +114,7 @@ const prepareCancellation = (escrow = escrowRecord(), type = 'FREELANCE_PROJECT'
     contract.job = { ...contract.job, jobType: 'NORMAL_EMPLOYMENT', engagementType: 'CONTRACT' };
     contract.application = { ...contract.application, status: 'PAYMENT_PENDING' };
   }
-  mockPrisma.contract.findFirst.mockResolvedValueOnce({ id: contractId, jobId });
+  mockPrisma.contract.findFirst.mockResolvedValueOnce({ id: contractId, jobId, employerId });
   mockPrisma.contract.findFirst.mockResolvedValueOnce(contract);
   mockPrisma.contract.findUnique.mockImplementation(async () => ({
     ...contract,
@@ -289,12 +289,16 @@ test('exposes no-escrow cancellation only after payment and financial history ch
     where: { OR: [{ contractId }] },
     select: { id: true },
   });
-  expect(mockPrisma.payment.findFirst).toHaveBeenCalledWith(expect.objectContaining({
+  expect(mockPrisma.payment.findFirst).toHaveBeenNthCalledWith(1, expect.objectContaining({
     where: { OR: expect.arrayContaining([
       { metadata: { path: ['contractId'], equals: contractId } },
       { providerReference: { startsWith: `leamjobs_${contractId}_` } },
     ]) },
   }));
+  expect(mockPrisma.payment.findFirst).toHaveBeenNthCalledWith(2, {
+    where: { userId: employerId, paymentType: 'CONTRACT_FUNDING', escrowId: null },
+    select: { id: true },
+  });
 });
 
 test('does not expose no-escrow cancellation when contract metadata finds a funding attempt', async () => {
@@ -327,9 +331,12 @@ test('exposes cancellation for an eligible Contract Job without escrow', async (
     where: { OR: expect.arrayContaining([
       { metadata: { path: ['contractId'], equals: contractId } },
       { providerReference: { startsWith: `leamjobs_${contractId}_` } },
-      { userId: employerId, paymentType: 'CONTRACT_FUNDING', escrowId: null },
     ]) },
   }));
+  expect(mockPrisma.payment.findFirst).toHaveBeenCalledWith({
+    where: { userId: employerId, paymentType: 'CONTRACT_FUNDING', escrowId: null },
+    select: { id: true },
+  });
 });
 
 test('blocks no-escrow cancellation when an unlinked employer funding payment exists', async () => {
@@ -339,6 +346,10 @@ test('blocks no-escrow cancellation when an unlinked employer funding payment ex
   await expect(cancelEmployerFreelanceContract({ contractId, employerId }))
     .rejects.toThrow('payment attempt on record');
 
+  expect(mockPrisma.payment.findFirst).toHaveBeenCalledWith({
+    where: { userId: employerId, paymentType: 'CONTRACT_FUNDING', escrowId: null },
+    select: { id: true },
+  });
   expect(mockPrisma.contract.update).not.toHaveBeenCalled();
 });
 
