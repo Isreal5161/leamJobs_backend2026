@@ -33,12 +33,20 @@ import {
 	cancelEmployerContract,
 	confirmEmployerContract,
 	deleteEmployerContract,
+	cancelEmployerContractPayment,
 	getEmployerContract,
 	getEmployerContracts,
+	getEmployerContractPaymentStatusController,
 	initializeEmployerContractPayment,
 	verifyEmployerContractPayment,
 } from '../controllers/contract.controller.js';
-import { validateContractId, validateContractPayment, validateContractPaymentVerification } from '../validators/contract.validation.js';
+import {
+  validateContractId,
+  validateContractPayment,
+  validateContractPaymentCancellation,
+  validateContractPaymentStatus,
+  validateContractPaymentVerification,
+} from '../validators/contract.validation.js';
 import {
   downloadEmployerContractWorkAttachment,
   listEmployerContractActivities,
@@ -107,6 +115,8 @@ employerRouter.post('/contracts/:contractId/confirm', confirmEmployerContract);
 employerRouter.get('/contracts/:contractId', getEmployerContract);
 employerRouter.post('/contracts/:contractId/payment', validateContractPayment, initializeEmployerContractPayment);
 employerRouter.post('/contracts/:contractId/payment/verify', validateContractPaymentVerification, verifyEmployerContractPayment);
+employerRouter.post('/contracts/:contractId/payment/status', validateContractPaymentStatus, getEmployerContractPaymentStatusController);
+employerRouter.post('/contracts/:contractId/payment/cancel', validateContractPaymentCancellation, cancelEmployerContractPayment);
 employerRouter.post('/contracts/:contractId/confirm-completion', confirmCompletion);
 employerRouter.get('/dashboard', dashboard);
 employerRouter.get('/interviews', validateInterviewList, listEmployerInterviewsController);

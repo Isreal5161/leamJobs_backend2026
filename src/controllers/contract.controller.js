@@ -6,6 +6,8 @@ import {
   submitContractCompletion,
 } from '../services/contract.service.js';
 import {
+  cancelEmployerContractPayment as cancelContractPayment,
+  getEmployerContractPaymentStatus,
   initializeContractPayment,
   getPaystackContractReturnUrl,
   verifyContractPayment,
@@ -69,9 +71,33 @@ export const initializeEmployerContractPayment = async (req, res, next) => {
       contractId: req.params.contractId,
       employerId: req.user.sub,
       idempotencyKey: req.body.idempotencyKey || req.get('Idempotency-Key'),
-      redirectPath: `/employer/contracts/${encodeURIComponent(req.params.contractId)}`,
+      redirectPath: `/employer/contracts/payment-result?contractId=${encodeURIComponent(req.params.contractId)}`,
     });
     return res.status(200).json({ success: true, data: result });
+  } catch (error) { return next(error); }
+};
+
+export const getEmployerContractPaymentStatusController = async (req, res, next) => {
+  try {
+    const result = await getEmployerContractPaymentStatus({
+      contractId: req.params.contractId,
+      employerId: req.user.sub,
+      providerReference: req.body.providerReference,
+      transactionId: req.body.transactionId === undefined ? undefined : String(req.body.transactionId),
+    });
+    return res.status(200).json({ success: true, data: { ...result, fundingContext: 'EMPLOYER' } });
+  } catch (error) { return next(error); }
+};
+
+export const cancelEmployerContractPayment = async (req, res, next) => {
+  try {
+    const result = await cancelContractPayment({
+      contractId: req.params.contractId,
+      employerId: req.user.sub,
+      providerReference: req.body.providerReference,
+      transactionId: req.body.transactionId === undefined ? undefined : String(req.body.transactionId),
+    });
+    return res.status(200).json({ success: true, data: { ...result, fundingContext: 'EMPLOYER' } });
   } catch (error) { return next(error); }
 };
 
@@ -82,9 +108,35 @@ export const initializeAdminContractPayment = async (req, res, next) => {
       contractId: req.params.contractId,
       employerId,
       idempotencyKey: req.body.idempotencyKey || req.get('Idempotency-Key'),
-      redirectPath: `/admin/contracts/${encodeURIComponent(req.params.contractId)}`,
+      redirectPath: `/admin/contracts/payment-result?contractId=${encodeURIComponent(req.params.contractId)}`,
     });
     return res.status(200).json({ success: true, data: result });
+  } catch (error) { return next(error); }
+};
+
+export const getAdminContractPaymentStatusController = async (req, res, next) => {
+  try {
+    const employerId = await getCanonicalLeamJobsEmployerId();
+    const result = await getEmployerContractPaymentStatus({
+      contractId: req.params.contractId,
+      employerId,
+      providerReference: req.body.providerReference,
+      transactionId: req.body.transactionId === undefined ? undefined : String(req.body.transactionId),
+    });
+    return res.status(200).json({ success: true, data: { ...result, fundingContext: 'ADMIN' } });
+  } catch (error) { return next(error); }
+};
+
+export const cancelAdminContractPayment = async (req, res, next) => {
+  try {
+    const employerId = await getCanonicalLeamJobsEmployerId();
+    const result = await cancelContractPayment({
+      contractId: req.params.contractId,
+      employerId,
+      providerReference: req.body.providerReference,
+      transactionId: req.body.transactionId === undefined ? undefined : String(req.body.transactionId),
+    });
+    return res.status(200).json({ success: true, data: { ...result, fundingContext: 'ADMIN' } });
   } catch (error) { return next(error); }
 };
 

@@ -128,7 +128,12 @@ const { canPossiblyCancelContract } = await import('../src/services/contract.ser
 
 beforeEach(() => {
   jest.clearAllMocks();
-  mockPrisma.user.findUnique.mockResolvedValue({ isActive: true, role: 'EMPLOYER' });
+  mockPrisma.user.findUnique.mockResolvedValue({
+    isActive: true,
+    role: 'EMPLOYER',
+    phone: '+2348000000000',
+    employerProfile: { companyName: 'LeamJobs Test Company' },
+  });
   mockPrisma.contract.findMany.mockResolvedValue([contractRecord()]);
   mockPrisma.contract.count.mockResolvedValue(1);
   mockPrisma.contract.findUnique.mockResolvedValue(contractRecord());

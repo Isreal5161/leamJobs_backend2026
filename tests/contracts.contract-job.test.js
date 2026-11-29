@@ -9,6 +9,7 @@ process.env.PAYSTACK_COLLECTION_ENABLED = 'false';
 process.env.FRONTEND_URL = 'https://leamjobs.test';
 
 const employerId = '11111111-1111-4111-8111-111111111111';
+const adminEmployerId = '99999999-9999-4999-8999-999999999999';
 const seekerId = '33333333-3333-4333-8333-333333333333';
 const jobId = 'aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa';
 const applicationId = 'bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb';
@@ -136,7 +137,7 @@ const cancelledContractRecord = (application = {
   };
 };
 
-const payment = ({ status = 'PENDING', provider = 'FLUTTERWAVE' } = {}) => ({
+const payment = ({ status = 'PENDING', provider = 'FLUTTERWAVE', ...overrides } = {}) => ({
   id: paymentId,
   userId: employerId,
   escrowId,
@@ -151,6 +152,7 @@ const payment = ({ status = 'PENDING', provider = 'FLUTTERWAVE' } = {}) => ({
   metadata: { contractId },
   verifiedAt: null,
   createdAt: new Date(),
+  ...overrides,
 });
 
 const paymentContractLookup = ({ provider = 'FLUTTERWAVE' } = {}) => ({
@@ -162,12 +164,21 @@ const paymentContractLookup = ({ provider = 'FLUTTERWAVE' } = {}) => ({
   },
 });
 
+const paymentStatusContract = ({ status, escrowStatus, paymentRecord = payment() } = {}) => {
+  const resolvedStatus = status ?? (paymentRecord.status === 'SUCCESSFUL' ? 'ACTIVE' : 'PENDING');
+  const resolvedEscrowStatus = escrowStatus ?? (paymentRecord.status === 'SUCCESSFUL' ? 'FUNDED' : 'UNFUNDED');
+  const contract = contractRecord({ status: resolvedStatus, escrowStatus: resolvedEscrowStatus });
+  contract.employerArchivedAt = null;
+  contract.freelanceDetails.escrow.payments = [paymentRecord];
+  return contract;
+};
+
 const mockPrisma = {
   application: { findFirst: jest.fn(), findMany: jest.fn(), count: jest.fn(), update: jest.fn(), updateMany: jest.fn() },
   contract: { create: jest.fn(), findUnique: jest.fn(), findFirst: jest.fn(), findMany: jest.fn(), update: jest.fn() },
   freelanceContract: { update: jest.fn() },
   escrow: { create: jest.fn(), findUnique: jest.fn(), update: jest.fn() },
-  payment: { create: jest.fn(), findUnique: jest.fn(), findFirst: jest.fn(), update: jest.fn() },
+  payment: { create: jest.fn(), findUnique: jest.fn(), findFirst: jest.fn(), update: jest.fn(), updateMany: jest.fn() },
   financialLedgerEntry: { createMany: jest.fn(), findFirst: jest.fn() },
   financialAuditLog: { findFirst: jest.fn() },
   dispute: { findFirst: jest.fn() },
@@ -205,7 +216,13 @@ const { initializePaystackPayment, isPaystackConfigured, verifyPaystackTransacti
 const { getEmployerCandidateSubscriptionTiers } = await import('../src/services/employerCandidates.service.js');
 const { createNotification } = await import('../src/services/notification.service.js');
 const { env } = await import('../src/config/env.js');
-const { getPaystackContractReturnUrl, initializeContractPayment, verifyContractPayment } = await import('../src/services/contractPayment.service.js');
+const {
+  cancelEmployerContractPayment,
+  getEmployerContractPaymentStatus,
+  getPaystackContractReturnUrl,
+  initializeContractPayment,
+  verifyContractPayment,
+} = await import('../src/services/contractPayment.service.js');
 
 beforeEach(() => {
   jest.resetAllMocks();
@@ -242,6 +259,7 @@ beforeEach(() => {
     storedPayment = { ...(storedPayment ?? payment()), ...data };
     return storedPayment;
   });
+  mockPrisma.payment.updateMany.mockResolvedValue({ count: 1 });
   mockPrisma.escrow.findUnique.mockResolvedValue({ id: escrowId, status: 'UNFUNDED', currency: 'NGN', grossAmount: new Prisma.Decimal('500000.00'), platformFeeAmount: new Prisma.Decimal('25000.00'), seekerNetAmount: new Prisma.Decimal('500000.00') });
   mockPrisma.escrow.update.mockResolvedValue({});
   mockPrisma.contract.update.mockResolvedValue({});
@@ -808,6 +826,60 @@ test('verified contract payment funds escrow and finalizes application acceptanc
   expect(result.payment.status).toBe('SUCCESSFUL');
 });
 
+test.each([
+  ['CONTRACT_PROJECT', 'PENDING'],
+  ['FREELANCE_PROJECT', 'ACTIVE'],
+])('shared verification funds canonical-admin %s records', async (type, status) => {
+  const adminPayment = payment({ userId: adminEmployerId });
+  const adminContract = contractRecord({ status });
+  adminContract.employerId = adminEmployerId;
+  adminContract.employer.id = adminEmployerId;
+  adminContract.type = type;
+  const lookup = paymentContractLookup();
+  lookup.employerId = adminEmployerId;
+  lookup.freelanceDetails.escrow.payments = [adminPayment];
+  mockPrisma.contract.findFirst
+    .mockResolvedValueOnce(lookup)
+    .mockResolvedValueOnce({
+      id: contractId,
+      type,
+      applicationId,
+      status,
+      employerId: adminEmployerId,
+      freelanceDetails: { currency: 'NGN' },
+    })
+    .mockResolvedValueOnce(adminContract);
+  storedPayment = adminPayment;
+
+  const result = await verifyContractPayment({
+    contractId,
+    employerId: adminEmployerId,
+    providerReference,
+    transactionId: '456789',
+  });
+
+  expect(result.payment.status).toBe('SUCCESSFUL');
+  expect(mockPrisma.payment.update).toHaveBeenCalledWith(expect.objectContaining({
+    where: { id: paymentId },
+    data: expect.objectContaining({ status: 'SUCCESSFUL' }),
+  }));
+  expect(mockPrisma.escrow.update).toHaveBeenCalledWith(expect.objectContaining({
+    where: { id: escrowId },
+    data: expect.objectContaining({ status: 'FUNDED' }),
+  }));
+  if (type === 'FREELANCE_PROJECT') {
+    expect(mockPrisma.freelanceContract.update).toHaveBeenCalledWith({
+      where: { contractId },
+      data: { workStatus: 'IN_PROGRESS' },
+    });
+  } else {
+    expect(mockPrisma.contract.update).toHaveBeenCalledWith({
+      where: { id: contractId },
+      data: { status: 'ACTIVE' },
+    });
+  }
+});
+
 test('a zero-percent snapshot charges only the project amount', async () => {
   const zeroFeeContract = contractRecord();
   zeroFeeContract.freelanceDetails.platformFeePercentage = new Prisma.Decimal('0.00');
@@ -1040,6 +1112,38 @@ test('Paystack callback bridge returns only to the payment contract page', async
   await expect(getPaystackContractReturnUrl(providerReference)).rejects.toMatchObject({ status: 404 });
 });
 
+test('Paystack contract callback can return to the dedicated employer payment result page', async () => {
+  mockPrisma.payment.findUnique.mockResolvedValue({
+    provider: 'PAYSTACK',
+    paymentType: 'CONTRACT_FUNDING',
+    metadata: { returnPath: `/employer/contracts/payment-result?contractId=${contractId}&providerReference=${providerReference}` },
+    escrow: { freelanceContract: { contract: { id: contractId } } },
+  });
+
+  const result = new URL(await getPaystackContractReturnUrl(providerReference));
+  expect(result.pathname).toBe('/employer/contracts/payment-result');
+  expect(result.searchParams.get('contractId')).toBe(contractId);
+  expect(result.searchParams.get('providerReference')).toBe(providerReference);
+  expect(result.searchParams.get('transaction_id')).toBe(providerReference);
+  expect(result.searchParams.get('tx_ref')).toBe(providerReference);
+});
+
+test('Paystack contract callback preserves the dedicated admin payment result route', async () => {
+  mockPrisma.payment.findUnique.mockResolvedValue({
+    provider: 'PAYSTACK',
+    paymentType: 'CONTRACT_FUNDING',
+    metadata: { returnPath: `/admin/contracts/payment-result?contractId=${contractId}&providerReference=${providerReference}` },
+    escrow: { freelanceContract: { contract: { id: contractId } } },
+  });
+
+  const result = new URL(await getPaystackContractReturnUrl(providerReference));
+  expect(result.pathname).toBe('/admin/contracts/payment-result');
+  expect(result.searchParams.get('contractId')).toBe(contractId);
+  expect(result.searchParams.get('providerReference')).toBe(providerReference);
+  expect(result.searchParams.get('transaction_id')).toBe(providerReference);
+  expect(result.searchParams.get('tx_ref')).toBe(providerReference);
+});
+
 test('pending provider status remains recoverable instead of becoming failed', async () => {
   mockPrisma.contract.findFirst.mockResolvedValue(paymentContractLookup());
   mockPrisma.contract.findFirst.mockResolvedValueOnce(paymentContractLookup())
@@ -1077,6 +1181,185 @@ test('wrong provider amount does not finalize a Contract Job', async () => {
   await expect(verifyContractPayment({ contractId, employerId, providerReference, transactionId: '456789' })).rejects.toMatchObject({ status: 422 });
   expect(mockPrisma.application.updateMany).not.toHaveBeenCalled();
   expect(mockPrisma.escrow.update).not.toHaveBeenCalled();
+});
+
+test('employer payment status is sourced from the owned contract payment and exposes only backend retry eligibility', async () => {
+  const pendingPayment = payment({ metadata: { contractId, checkoutUrl: 'https://checkout.test' } });
+  mockPrisma.contract.findFirst.mockResolvedValue(paymentStatusContract({ paymentRecord: pendingPayment }));
+
+  const result = await getEmployerContractPaymentStatus({ contractId, employerId, providerReference });
+
+  expect(result.payment.status).toBe('PENDING');
+  expect(result.contract.jobId).toBe(jobId);
+  expect(result.payment.amount).toBe('525000.00');
+  expect(result.payment.currency).toBe('NGN');
+  expect(result.retryEligible).toBe(false);
+  expect(result.cancelEligible).toBe(true);
+  expect(verifyFlutterwaveTransaction).not.toHaveBeenCalled();
+});
+
+test('employer status reports verified successful provider transactions and never exposes checkout URLs', async () => {
+  const successfulPayment = payment({
+    status: 'SUCCESSFUL',
+    transactionId: '456789',
+    metadata: { contractId, checkoutUrl: 'https://checkout.test' },
+  });
+  mockPrisma.contract.findFirst.mockResolvedValue(paymentStatusContract({ paymentRecord: successfulPayment }));
+
+  const result = await getEmployerContractPaymentStatus({ contractId, employerId, providerReference });
+
+  expect(result.payment.status).toBe('SUCCESSFUL');
+  expect(result.contract.escrowStatus).toBe('FUNDED');
+  expect(result).not.toHaveProperty('payment.checkoutUrl');
+  expect(result.retryEligible).toBe(false);
+  expect(result.cancelEligible).toBe(false);
+});
+
+test('employer payment status verifies returned transactions and keeps pending provider results processing', async () => {
+  storedPayment = payment({
+    transactionId: '456789',
+    metadata: { contractId, checkoutUrl: 'https://checkout.test' },
+  });
+  mockPrisma.contract.findFirst
+    .mockResolvedValueOnce(paymentStatusContract({ paymentRecord: storedPayment }))
+    .mockResolvedValueOnce(paymentContractLookup())
+    .mockResolvedValueOnce(contractRecord())
+    .mockImplementation(async () => paymentStatusContract({ paymentRecord: storedPayment }));
+  verifyFlutterwaveTransaction.mockResolvedValue({
+    id: 456789,
+    tx_ref: providerReference,
+    amount: 525000,
+    currency: 'NGN',
+    status: 'pending',
+  });
+
+  const result = await getEmployerContractPaymentStatus({
+    contractId,
+    employerId,
+    providerReference,
+    transactionId: '456789',
+  });
+
+  expect(verifyFlutterwaveTransaction).toHaveBeenCalledWith('456789');
+  expect(result.payment.status).toBe('PROCESSING');
+  expect(result.retryEligible).toBe(false);
+  expect(result.cancelEligible).toBe(false);
+  expect(result.providerConfirmationPending).toBe(true);
+});
+
+test('employer payment status cannot access another employer contract payment', async () => {
+  mockPrisma.contract.findFirst.mockResolvedValue(null);
+
+  await expect(getEmployerContractPaymentStatus({ contractId, employerId: '22222222-2222-4222-8222-222222222222', providerReference }))
+    .rejects.toMatchObject({ status: 404 });
+});
+
+test('missing employer payment reference is rejected', async () => {
+  await expect(getEmployerContractPaymentStatus({ contractId, employerId, providerReference: '' }))
+    .rejects.toMatchObject({ status: 400 });
+  expect(mockPrisma.contract.findFirst).not.toHaveBeenCalled();
+});
+
+test('successful and refunded contract payments cannot be cancelled or retried', async () => {
+  const successfulPayment = payment({ status: 'SUCCESSFUL', transactionId: '456789' });
+  mockPrisma.contract.findFirst.mockResolvedValueOnce(paymentStatusContract({ paymentRecord: successfulPayment }));
+
+  const successful = await cancelEmployerContractPayment({ contractId, employerId, providerReference });
+
+  expect(successful.payment.status).toBe('SUCCESSFUL');
+  expect(successful.cancelEligible).toBe(false);
+  expect(successful.retryEligible).toBe(false);
+  expect(mockPrisma.payment.updateMany).not.toHaveBeenCalled();
+
+  const refundedPayment = payment({ status: 'REFUNDED', transactionId: '456789' });
+  mockPrisma.contract.findFirst.mockResolvedValueOnce(paymentStatusContract({
+    status: 'ACTIVE',
+    escrowStatus: 'REFUNDED',
+    paymentRecord: refundedPayment,
+  }));
+  const refunded = await getEmployerContractPaymentStatus({ contractId, employerId, providerReference });
+  expect(refunded.payment.status).toBe('REFUNDED');
+  expect(refunded.retryEligible).toBe(false);
+  expect(refunded.cancelEligible).toBe(false);
+});
+
+test('provider-confirmed failed or cancelled payment attempts are eligible for a fresh attempt', async () => {
+  for (const finalStatus of ['FAILED', 'CANCELLED']) {
+    const priorPayment = payment({ status: finalStatus, transactionId: '456789' });
+    const record = contractRecord();
+    record.freelanceDetails.escrow.payments = [priorPayment];
+    mockPrisma.contract.findUnique.mockResolvedValue(record);
+
+    const result = await initializeContractPayment({
+      contractId,
+      employerId,
+      idempotencyKey: `retry-${finalStatus.toLowerCase()}`,
+    });
+
+    expect(result.payment.status).toBe('PENDING');
+    expect(mockPrisma.payment.create.mock.calls.at(-1)[0].data.idempotencyKey).toBe(`retry-${finalStatus.toLowerCase()}`);
+    expect(result.payment.providerReference).not.toBe(priorPayment.providerReference);
+  }
+});
+
+test('cancellation of an unfinished checkout remains processing and non-retryable until provider reconciliation', async () => {
+  storedPayment = payment({ metadata: { contractId, checkoutUrl: 'https://checkout.test' } });
+  mockPrisma.contract.findFirst.mockImplementation(async () => paymentStatusContract({ paymentRecord: storedPayment }));
+  mockPrisma.payment.updateMany.mockImplementation(async ({ data }) => {
+    storedPayment = { ...storedPayment, ...data };
+    return { count: 1 };
+  });
+
+  const result = await cancelEmployerContractPayment({ contractId, employerId, providerReference });
+
+  expect(mockPrisma.payment.updateMany).toHaveBeenCalledWith(expect.objectContaining({
+    where: expect.objectContaining({ status: 'PENDING', providerReference, userId: employerId }),
+    data: expect.objectContaining({
+      status: 'PROCESSING',
+      metadata: expect.objectContaining({ cancellationProviderReconciliationPending: true }),
+    }),
+  }));
+  expect(result.payment.status).toBe('PROCESSING');
+  expect(result.retryEligible).toBe(false);
+  expect(result.providerConfirmationPending).toBe(true);
+  expect(verifyFlutterwaveTransaction).not.toHaveBeenCalled();
+});
+
+test('provider-confirmed Flutterwave cancellation becomes retry-eligible only after reconciliation', async () => {
+  mockPrisma.contract.findFirst
+    .mockResolvedValueOnce(paymentContractLookup())
+    .mockResolvedValue(contractRecord());
+  verifyFlutterwaveTransaction.mockResolvedValue({
+    id: 456789,
+    tx_ref: providerReference,
+    amount: 525000,
+    currency: 'NGN',
+    status: 'cancelled',
+  });
+
+  await expect(verifyContractPayment({ contractId, employerId, providerReference, transactionId: '456789' }))
+    .rejects.toMatchObject({ status: 422, reconciliationComplete: true });
+
+  expect(mockPrisma.payment.update).toHaveBeenCalledWith(expect.objectContaining({
+    data: expect.objectContaining({ status: 'CANCELLED' }),
+  }));
+  expect(mockPrisma.escrow.update).not.toHaveBeenCalled();
+});
+
+test('a concurrent successful verification wins over cancellation', async () => {
+  storedPayment = payment({ metadata: { contractId, checkoutUrl: 'https://checkout.test' } });
+  mockPrisma.contract.findFirst.mockImplementation(async () => paymentStatusContract({ paymentRecord: storedPayment }));
+  mockPrisma.payment.updateMany.mockImplementation(async () => {
+    storedPayment = payment({ status: 'SUCCESSFUL', transactionId: '456789' });
+    return { count: 0 };
+  });
+
+  const result = await cancelEmployerContractPayment({ contractId, employerId, providerReference });
+
+  expect(result.payment.status).toBe('SUCCESSFUL');
+  expect(result.contract.escrowStatus).toBe('FUNDED');
+  expect(result.cancelEligible).toBe(false);
+  expect(result.retryEligible).toBe(false);
 });
 
 test('a late failed verification cannot downgrade a successful funded payment', async () => {

@@ -132,6 +132,8 @@ beforeEach(() => {
     id: where.id,
     isActive: true,
     role: where.id === employerId ? 'EMPLOYER' : 'SEEKER',
+    phone: where.id === employerId ? '+2348000000000' : null,
+    employerProfile: where.id === employerId ? { companyName: 'LeamJobs Test Company' } : null,
   }));
   webhookEvents.clear();
   mockPrisma.$transaction.mockImplementation(async (callback) => callback(mockPrisma));
@@ -212,6 +214,18 @@ test('direct contract-payment API is blocked before creating a payment or callin
   expect(mockPrisma.$transaction).not.toHaveBeenCalled();
   expect(global.fetch).not.toHaveBeenCalled();
 }, 15_000);
+
+test('employer payment status and cancellation endpoints require authentication', async () => {
+  const statusResponse = await request(app)
+    .post(`/api/employer/contracts/${contractId}/payment/status`)
+    .send({ providerReference });
+  const cancelResponse = await request(app)
+    .post(`/api/employer/contracts/${contractId}/payment/cancel`)
+    .send({ providerReference });
+
+  expect(statusResponse.status).toBe(401);
+  expect(cancelResponse.status).toBe(401);
+});
 
 const paystackWebhookPayload = (transactionId = 987654) => ({
   event: 'charge.success',

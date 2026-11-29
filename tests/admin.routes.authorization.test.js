@@ -75,6 +75,8 @@ const expectedPermissionsByRoute = new Map([
   ['POST /contracts/:contractId/confirm', ['contracts.confirm']],
   ['POST /contracts/:contractId/payment', ['finance.contractFunding.execute']],
   ['POST /contracts/:contractId/payment/verify', ['finance.contractFunding.execute']],
+  ['POST /contracts/:contractId/payment/status', ['finance.contractFunding.execute']],
+  ['POST /contracts/:contractId/payment/cancel', ['finance.contractFunding.execute']],
   ['POST /contracts/:contractId/confirm-completion', ['contracts.complete']],
   ['PATCH /jobs/:jobId', ['jobs.edit']],
   ['PATCH /jobs/:jobId/approve', ['jobs.moderate']],

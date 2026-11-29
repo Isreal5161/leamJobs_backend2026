@@ -166,6 +166,19 @@ const fundingBreakdown = (details, paymentAmount) => ({
   currency: details.currency,
 });
 
+const getPaymentReturnPath = (redirectPath, contractId, providerReference) => {
+  const fallbackPath = `/employer/contracts/${encodeURIComponent(contractId)}`;
+  const returnUrl = new URL(redirectPath || fallbackPath, 'https://leamjobs.invalid');
+  if ([
+    '/employer/contracts/payment-result',
+    '/admin/contracts/payment-result',
+  ].includes(returnUrl.pathname)) {
+    returnUrl.searchParams.set('contractId', contractId);
+    returnUrl.searchParams.set('providerReference', providerReference);
+  }
+  return `${returnUrl.pathname}${returnUrl.search}${returnUrl.hash}`;
+};
+
 const findExistingAttempt = (payments, idempotencyKey) => payments.find((payment) => (
   payment.idempotencyKey === idempotencyKey
   || ['PENDING', 'PROCESSING', 'SUCCESSFUL'].includes(payment.status)
@@ -190,6 +203,11 @@ export const initializeContractPayment = async ({ contractId, employerId, idempo
     const contract = await lockPaymentContract(transaction, contractId);
     assertPaymentContract(contract, employerId);
     assertCollectionCurrencyEnabled(contract.freelanceDetails.currency);
+    if (contract.freelanceDetails.escrow.payments.some((payment) => (
+      payment.metadata?.cancellationProviderReconciliationPending === true
+    ))) {
+      throw new ContractPaymentError('A previous payment attempt is still awaiting provider reconciliation', 409);
+    }
     const existing = findExistingAttempt(contract.freelanceDetails.escrow.payments, requestedKey);
     const provider = existing?.provider ?? 'FLUTTERWAVE';
     if (existing?.status === 'SUCCESSFUL') {
@@ -225,6 +243,7 @@ export const initializeContractPayment = async ({ contractId, employerId, idempo
         assertPaystackCollectionAvailable(contract.freelanceDetails.currency);
       }
       const metadata = { ...(lockedPayment?.metadata ?? {}) };
+      const returnPath = getPaymentReturnPath(redirectPath, contractId, lockedPayment.providerReference);
       if (lockedPayment?.status === 'FAILED') delete metadata.checkoutUrl;
       const payment = await transaction.payment.update({
         where: { id: existing.id },
@@ -235,6 +254,7 @@ export const initializeContractPayment = async ({ contractId, employerId, idempo
             projectAmount: new Prisma.Decimal(contract.freelanceDetails.agreedAmount).toFixed(2),
             platformFeeAmount: new Prisma.Decimal(contract.freelanceDetails.platformFeeAmount).toFixed(2),
             fundingModel: isAdditiveFundingSnapshot(contract.freelanceDetails) ? 'ADDITIVE' : 'LEGACY_DEDUCTED',
+            returnPath,
             [INITIALIZATION_CLAIM_KEY]: initializationToken,
           },
         },
@@ -260,6 +280,7 @@ export const initializeContractPayment = async ({ contractId, employerId, idempo
     }
     await initializeSeekerWallet(transaction, contract.seekerId, contract.freelanceDetails.currency);
     const providerReference = `leamjobs_${contractId}_${crypto.randomUUID()}`;
+    const returnPath = getPaymentReturnPath(redirectPath, contractId, providerReference);
     const payment = await transaction.payment.create({
       data: {
         userId: employerId,
@@ -273,7 +294,7 @@ export const initializeContractPayment = async ({ contractId, employerId, idempo
         provider,
         metadata: {
           contractId,
-          returnPath: redirectPath || `/employer/contracts/${encodeURIComponent(contractId)}`,
+          returnPath,
           projectAmount: new Prisma.Decimal(contract.freelanceDetails.agreedAmount).toFixed(2),
           platformFeeAmount: new Prisma.Decimal(contract.freelanceDetails.platformFeeAmount).toFixed(2),
           fundingModel: isAdditiveFundingSnapshot(contract.freelanceDetails) ? 'ADDITIVE' : 'LEGACY_DEDUCTED',
@@ -312,6 +333,11 @@ export const initializeContractPayment = async ({ contractId, employerId, idempo
     await releaseInitializationClaim(attempt.payment.id, attempt.initializationToken);
     throw new ContractPaymentError('Employer email is required to start payment', 422);
   }
+  const frontendBaseUrl = env.FRONTEND_URL || env.FRONTEND_URL_PROD;
+  if (!frontendBaseUrl) {
+    await releaseInitializationClaim(attempt.payment.id, attempt.initializationToken);
+    throw new ContractPaymentError('Frontend return URL is not configured', 503);
+  }
 
   let checkoutCreated = false;
   try {
@@ -339,7 +365,10 @@ export const initializeContractPayment = async ({ contractId, employerId, idempo
           projectAmount: attempt.payment.metadata?.projectAmount ?? amount,
           platformFeeAmount: attempt.payment.metadata?.platformFeeAmount ?? '0.00',
         },
-        redirectUrl: `${env.FRONTEND_URL}${redirectPath || `/employer/contracts/${encodeURIComponent(contractId)}`}`,
+        redirectUrl: new URL(
+          attempt.payment.metadata?.returnPath || getPaymentReturnPath(redirectPath, contractId, attempt.payment.providerReference),
+          `${frontendBaseUrl.replace(/\/$/, '')}/`,
+        ).toString(),
       });
     if (checkout.providerReference !== attempt.payment.providerReference) {
       const referenceError = new ContractPaymentError('Payment provider returned an unexpected reference', 502);
@@ -415,12 +444,16 @@ const validateProviderPayment = (providerPayment, payment, transactionId) => {
   const paymentStatus = isPaystack
     ? status === 'success'
       ? 'SUCCESSFUL'
-      : ['failed', 'abandoned'].includes(status)
+      : status === 'abandoned'
+        ? 'CANCELLED'
+        : status === 'failed'
         ? 'FAILED'
         : 'PROCESSING'
     : status === 'successful'
       ? 'SUCCESSFUL'
-      : ['failed', 'cancelled', 'canceled'].includes(status)
+      : status === 'cancelled' || status === 'canceled'
+        ? 'CANCELLED'
+        : status === 'failed'
         ? 'FAILED'
         : 'PROCESSING';
   return { status: paymentStatus, transactionId: providerTransactionId };
@@ -470,6 +503,22 @@ const transitionPaymentStatus = async (payment, status, metadata, webhookClaim =
   ]);
   if (!current || !escrow) throw new ContractPaymentError('Payment escrow is unavailable', 422);
   if (current.status === 'SUCCESSFUL' || escrow.status === 'FUNDED') return current;
+  if (current.status === 'CANCELLED'
+    && ['FAILED', 'CANCELLED'].includes(status)
+    && ['UNFUNDED', 'FUNDING'].includes(escrow.status)) {
+    return transaction.payment.update({
+      where: { id: payment.id },
+      data: {
+        status: 'CANCELLED',
+        metadata: {
+          ...(current.metadata ?? {}),
+          ...metadata,
+          cancellationProviderReconciliationPending: false,
+        },
+      },
+      select: paymentSelect,
+    });
+  }
   if (!['PENDING', 'PROCESSING'].includes(current.status) || !['UNFUNDED', 'FUNDING'].includes(escrow.status)) return current;
   return transaction.payment.update({
     where: { id: payment.id },
@@ -583,12 +632,13 @@ export const verifyContractPayment = async ({ contractId, employerId, providerRe
     throw error;
   }
 
-  if (verification.status === 'FAILED') {
-    const updatedPayment = await transitionPaymentStatus(payment, 'FAILED', {
+  if (verification.status === 'FAILED' || verification.status === 'CANCELLED') {
+    const updatedPayment = await transitionPaymentStatus(payment, verification.status, {
       ...(payment.metadata ?? {}),
       contractId: resolvedContractId,
       providerStatus: String(providerPayment.status ?? ''),
       providerTransactionId: verification.transactionId,
+      cancellationProviderReconciliationPending: false,
     }, webhookClaim);
     if (updatedPayment.status === 'SUCCESSFUL') {
       if (updatedPayment.transactionId !== verification.transactionId) {
@@ -596,16 +646,19 @@ export const verifyContractPayment = async ({ contractId, employerId, providerRe
       }
       return { payment: paymentResponse(updatedPayment), contract: await getContractForPayment(resolvedContractId, employerId) };
     }
+    const providerCancelled = verification.status === 'CANCELLED';
     await createNotification({
       recipientUserId: employerId,
       type: 'ALERT',
       category: 'PAYMENT',
-      eventKey: `contract:payment-failed:${payment.id}`,
-      title: 'Contract payment failed',
-      message: `${payment.provider} confirmed that the funding payment failed. You can start a new payment attempt.`,
+      eventKey: `contract:payment-${providerCancelled ? 'cancelled' : 'failed'}:${payment.id}`,
+      title: providerCancelled ? 'Contract payment cancelled' : 'Contract payment failed',
+      message: providerCancelled
+        ? `${payment.provider} confirmed that the funding payment was cancelled. You can start a new payment attempt.`
+        : `${payment.provider} confirmed that the funding payment failed. You can start a new payment attempt.`,
       link: `/employer/contracts/${resolvedContractId}`,
     }).catch(() => undefined);
-    const error = new ContractPaymentError(`${payment.provider} payment verification failed`, 422);
+    const error = new ContractPaymentError(`${payment.provider} payment verification ${providerCancelled ? 'was cancelled' : 'failed'}`, 422);
     error.reconciliationComplete = true;
     throw error;
   }
@@ -687,7 +740,16 @@ export const verifyContractPayment = async ({ contractId, employerId, providerRe
     }
     const updatedPayment = await transaction.payment.update({
       where: { id: payment.id },
-      data: { status: 'SUCCESSFUL', transactionId: verification.transactionId, verifiedAt: new Date(), metadata: { ...(locked.metadata ?? {}), providerStatus: providerPayment.status } },
+      data: {
+        status: 'SUCCESSFUL',
+        transactionId: verification.transactionId,
+        verifiedAt: new Date(),
+        metadata: {
+          ...(locked.metadata ?? {}),
+          providerStatus: providerPayment.status,
+          cancellationProviderReconciliationPending: false,
+        },
+      },
       select: paymentSelect,
     });
     await transaction.escrow.update({
@@ -765,6 +827,267 @@ const getContractForPayment = async (contractId, employerId, transaction = prism
   });
   if (!contract) throw new ContractNotFoundError();
   return mapContract(contract);
+};
+
+const readEmployerContractPaymentSnapshot = async ({ contractId, employerId, providerReference }, transaction = prisma) => {
+  const contract = await transaction.contract.findFirst({
+    where: { id: contractId, employerId },
+    select: {
+      id: true,
+      jobId: true,
+      employerId: true,
+      employerArchivedAt: true,
+      type: true,
+      status: true,
+      freelanceDetails: {
+        select: {
+          currency: true,
+          escrow: {
+            select: {
+              id: true,
+              status: true,
+              currency: true,
+              fundedAt: true,
+              releasedAt: true,
+              releasedAmount: true,
+              refundedAmount: true,
+              payments: {
+                where: { paymentType: 'CONTRACT_FUNDING' },
+                orderBy: { createdAt: 'desc' },
+                select: paymentSelect,
+              },
+            },
+          },
+        },
+      },
+    },
+  });
+  if (!contract) throw new ContractNotFoundError();
+  const escrow = contract.freelanceDetails?.escrow;
+  if (!escrow) throw new ContractPaymentError('The contract escrow is unavailable', 422);
+  const payment = escrow.payments.find((item) => item.providerReference === providerReference);
+  if (!payment) throw new ContractPaymentError('Payment attempt not found', 404);
+  assertContractFundingPayment(payment, contract, escrow);
+  return { contract, escrow, payment };
+};
+
+const contractFundingIsAvailable = ({ contract, escrow }) => (
+  !contract.employerArchivedAt
+  && (contract.type === 'CONTRACT_PROJECT'
+    ? contract.status === 'PENDING'
+    : contract.type === 'FREELANCE_PROJECT' && ['PENDING', 'ACTIVE'].includes(contract.status))
+  && ['UNFUNDED', 'FUNDING'].includes(escrow.status)
+  && !escrow.releasedAt
+  && new Prisma.Decimal(escrow.releasedAmount ?? 0).isZero()
+  && new Prisma.Decimal(escrow.refundedAmount ?? 0).isZero()
+);
+
+const employerPaymentStatusResponse = (snapshot, providerMessage) => {
+  const { contract, escrow, payment } = snapshot;
+  const paymentDetails = paymentResponse(payment);
+  delete paymentDetails.checkoutUrl;
+  const otherActiveAttempt = escrow.payments.some((item) => (
+    item.id !== payment.id && ['PENDING', 'PROCESSING', 'SUCCESSFUL'].includes(item.status)
+  ));
+  const fundingAvailable = contractFundingIsAvailable(snapshot);
+  const cancellationProviderReconciliationPending = payment.metadata?.cancellationProviderReconciliationPending === true;
+  const canRetry = fundingAvailable
+    && !otherActiveAttempt
+    && ['FAILED', 'CANCELLED'].includes(payment.status)
+    && !cancellationProviderReconciliationPending;
+  const canCancel = fundingAvailable
+    && payment.status === 'PENDING'
+    && Boolean(payment.metadata?.checkoutUrl)
+    && !payment.metadata?.[INITIALIZATION_CLAIM_KEY]
+    && !payment.transactionId
+    && !payment.metadata?.providerTransactionId;
+  const message = providerMessage
+    ?? (cancellationProviderReconciliationPending
+      ? 'Cancellation was requested, but the provider has not confirmed the final transaction state. Check again before trying another payment.'
+      : payment.status === 'PENDING'
+        ? 'The provider has not returned a transaction ID yet. Your payment remains pending; check again shortly.'
+        : payment.status === 'PROCESSING'
+          ? 'The provider has not confirmed the transaction yet. Your payment remains processing.'
+          : payment.status === 'SUCCESSFUL'
+            ? 'The provider confirmed this payment and the contract escrow is funded.'
+            : payment.status === 'FAILED'
+              ? 'The provider confirmed that this payment failed. You can start a new attempt if the contract is still eligible.'
+              : payment.status === 'CANCELLED'
+                ? 'This payment attempt was cancelled. You can start a new attempt if the contract is still eligible.'
+                : payment.status === 'REFUNDED'
+                  ? 'This payment was refunded. A new funding attempt is not available from this result.'
+                  : 'The payment status is not available.');
+  return {
+    payment: paymentDetails,
+    contract: {
+      id: contract.id,
+      jobId: contract.jobId,
+      type: contract.type,
+      status: contract.status,
+      escrowStatus: escrow.status,
+    },
+    retryEligible: canRetry,
+    cancelEligible: canCancel,
+    providerConfirmationPending: cancellationProviderReconciliationPending
+      || ['PENDING', 'PROCESSING'].includes(payment.status),
+    message,
+  };
+};
+
+const providerTransactionForPayment = (payment, suppliedTransactionId) => {
+  if (payment.provider === 'PAYSTACK') {
+    return String(suppliedTransactionId ?? payment.transactionId ?? payment.metadata?.providerTransactionId ?? payment.providerReference);
+  }
+  const candidate = suppliedTransactionId ?? payment.transactionId ?? payment.metadata?.providerTransactionId;
+  return /^\d+$/.test(String(candidate ?? '')) ? String(candidate) : null;
+};
+
+export const getEmployerContractPaymentStatus = async ({
+  contractId,
+  employerId,
+  providerReference,
+  transactionId,
+}) => {
+  if (typeof providerReference !== 'string' || !providerReference.trim()) {
+    throw new ContractPaymentError('Payment reference is required', 400);
+  }
+  let snapshot = await readEmployerContractPaymentSnapshot({ contractId, employerId, providerReference });
+  const providerTransactionId = providerTransactionForPayment(snapshot.payment, transactionId);
+  const shouldVerify = ['PENDING', 'PROCESSING'].includes(snapshot.payment.status)
+    && Boolean(providerTransactionId);
+  let providerMessage;
+
+  if (shouldVerify) {
+    try {
+      const verified = await verifyContractPayment({
+        contractId,
+        employerId,
+        providerReference,
+        transactionId: providerTransactionId,
+      });
+      if (verified.pending) {
+        providerMessage = 'The provider has not confirmed the transaction yet. Your payment remains processing.';
+      }
+    } catch (error) {
+      if (error.reconciliationComplete) {
+        providerMessage = undefined;
+      } else if (error.status === 422) {
+        providerMessage = 'The provider could not confirm these transaction details. Your payment remains under review; do not start another attempt yet.';
+      } else if (error.outcomeUnknown || error.status >= 500) {
+        providerMessage = 'We could not reach the provider to confirm this payment. Its status has not been changed; try checking again shortly.';
+      } else {
+        throw error;
+      }
+    }
+    snapshot = await readEmployerContractPaymentSnapshot({ contractId, employerId, providerReference });
+  }
+
+  return employerPaymentStatusResponse(snapshot, providerMessage);
+};
+
+export const cancelEmployerContractPayment = async ({
+  contractId,
+  employerId,
+  providerReference,
+  transactionId,
+}) => {
+  if (typeof providerReference !== 'string' || !providerReference.trim()) {
+    throw new ContractPaymentError('Payment reference is required', 400);
+  }
+  const initialSnapshot = await readEmployerContractPaymentSnapshot({ contractId, employerId, providerReference });
+  const providerTransactionId = providerTransactionForPayment(initialSnapshot.payment, transactionId);
+
+  if (initialSnapshot.payment.status === 'PROCESSING'
+    && initialSnapshot.payment.metadata?.cancellationProviderReconciliationPending === true
+    && !providerTransactionId) {
+    return employerPaymentStatusResponse(initialSnapshot);
+  }
+  if (initialSnapshot.payment.status !== 'PENDING') {
+    return employerPaymentStatusResponse(initialSnapshot);
+  }
+
+  if (initialSnapshot.payment.provider === 'PAYSTACK' || providerTransactionId) {
+    try {
+      await verifyContractPayment({
+        contractId,
+        employerId,
+        providerReference,
+        transactionId: providerTransactionId,
+      });
+    } catch (error) {
+      if (!error.reconciliationComplete && error.status !== 422) throw error;
+    }
+    const reconciledSnapshot = await readEmployerContractPaymentSnapshot({ contractId, employerId, providerReference });
+    return employerPaymentStatusResponse(
+      reconciledSnapshot,
+      reconciledSnapshot.payment.status === 'PROCESSING'
+        ? 'The provider is still processing this transaction, so the attempt cannot be cancelled yet.'
+        : undefined,
+    );
+  }
+
+  const cancelledSnapshot = await prisma.$transaction(async (transaction) => {
+    await transaction.$queryRaw`
+      SELECT "id"
+      FROM "Contract"
+      WHERE "id" = ${contractId}
+      FOR UPDATE
+    `;
+    const lockedSnapshot = await readEmployerContractPaymentSnapshot(
+      { contractId, employerId, providerReference },
+      transaction,
+    );
+    await transaction.$queryRaw`
+      SELECT "id"
+      FROM "Escrow"
+      WHERE "id" = ${lockedSnapshot.escrow.id}
+      FOR UPDATE
+    `;
+    const currentSnapshot = await readEmployerContractPaymentSnapshot(
+      { contractId, employerId, providerReference },
+      transaction,
+    );
+    if (!contractFundingIsAvailable(currentSnapshot)) {
+      return currentSnapshot;
+    }
+    if (currentSnapshot.payment.status !== 'PENDING'
+      || !currentSnapshot.payment.metadata?.checkoutUrl
+      || currentSnapshot.payment.metadata?.[INITIALIZATION_CLAIM_KEY]
+      || currentSnapshot.payment.transactionId
+      || currentSnapshot.payment.metadata?.providerTransactionId) {
+      return currentSnapshot;
+    }
+
+    const updated = await transaction.payment.updateMany({
+      where: {
+        id: currentSnapshot.payment.id,
+        userId: employerId,
+        escrowId: currentSnapshot.escrow.id,
+        providerReference,
+        paymentType: 'CONTRACT_FUNDING',
+        status: 'PENDING',
+      },
+      data: {
+        status: 'PROCESSING',
+        metadata: {
+          ...(currentSnapshot.payment.metadata ?? {}),
+          cancellationRequestedAt: new Date().toISOString(),
+          cancellationProviderReconciliationPending: true,
+        },
+      },
+    });
+    if (updated.count !== 1) {
+      return readEmployerContractPaymentSnapshot({ contractId, employerId, providerReference }, transaction);
+    }
+    return readEmployerContractPaymentSnapshot({ contractId, employerId, providerReference }, transaction);
+  });
+
+  return employerPaymentStatusResponse(
+    cancelledSnapshot,
+    cancelledSnapshot.payment.status === 'PROCESSING'
+      ? 'Cancellation was requested, but the provider has not confirmed whether a transaction completed. The attempt remains processing, so retry is unavailable until reconciliation.'
+      : undefined,
+  );
 };
 
 const webhookEventWhere = (eventId, provider = 'FLUTTERWAVE') => ({
@@ -1009,14 +1332,17 @@ export const getPaystackContractReturnUrl = async (reference) => {
   const configuredPath = payment.metadata?.returnPath;
   const employerPath = `/employer/contracts/${encodeURIComponent(contractId)}`;
   const adminPath = `/admin/contracts/${encodeURIComponent(contractId)}`;
-  const returnPath = typeof configuredPath === 'string' && [employerPath, adminPath].includes(configuredPath)
+  const employerResultPath = `/employer/contracts/payment-result?contractId=${encodeURIComponent(contractId)}&providerReference=${encodeURIComponent(reference)}`;
+  const adminResultPath = `/admin/contracts/payment-result?contractId=${encodeURIComponent(contractId)}&providerReference=${encodeURIComponent(reference)}`;
+  const returnPath = typeof configuredPath === 'string' && [employerPath, adminPath, employerResultPath, adminResultPath].includes(configuredPath)
     ? configuredPath
     : employerPath;
   const frontendBaseUrl = env.FRONTEND_URL || env.FRONTEND_URL_PROD;
   if (!frontendBaseUrl) throw new ContractPaymentError('Frontend return URL is not configured', 503);
-  const frontendUrl = frontendBaseUrl.replace(/\/$/, '');
-  const query = new URLSearchParams({ transaction_id: reference, tx_ref: reference });
-  return `${frontendUrl}${returnPath}?${query.toString()}`;
+  const frontendUrl = new URL(returnPath, `${frontendBaseUrl.replace(/\/$/, '')}/`);
+  frontendUrl.searchParams.set('transaction_id', reference);
+  frontendUrl.searchParams.set('tx_ref', reference);
+  return frontendUrl.toString();
 };
 
 export const processPendingContractWebhookEvents = async ({ batchSize = 25, now = new Date() } = {}) => {

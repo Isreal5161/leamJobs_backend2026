@@ -51,11 +51,18 @@ import {
 import {
   confirmAdminCompletion,
   confirmAdminContract,
+  cancelAdminContractPayment,
+  getAdminContractPaymentStatusController,
   initializeAdminContractPayment,
   verifyAdminContractPayment,
 } from '../controllers/contract.controller.js';
 import { validateEmployerApplicationStatus } from '../validators/employerApplications.validation.js';
-import { validateContractPayment, validateContractPaymentVerification } from '../validators/contract.validation.js';
+import {
+  validateContractPayment,
+  validateContractPaymentCancellation,
+  validateContractPaymentStatus,
+  validateContractPaymentVerification,
+} from '../validators/contract.validation.js';
 import { validateAdminPaymentsQuery } from '../validators/adminPayments.validation.js';
 import {
   listAdminConversionOperationsController,
@@ -149,6 +156,8 @@ adminRouter.post('/contracts/:contractId/archive', requireAdminPermission('contr
 adminRouter.post('/contracts/:contractId/confirm', requireAdminPermission('contracts.confirm'), confirmAdminContract);
 adminRouter.post('/contracts/:contractId/payment', requireAdminPermission('finance.contractFunding.execute'), validateContractPayment, initializeAdminContractPayment);
 adminRouter.post('/contracts/:contractId/payment/verify', requireAdminPermission('finance.contractFunding.execute'), validateContractPaymentVerification, verifyAdminContractPayment);
+adminRouter.post('/contracts/:contractId/payment/status', requireAdminPermission('finance.contractFunding.execute'), validateContractPaymentStatus, getAdminContractPaymentStatusController);
+adminRouter.post('/contracts/:contractId/payment/cancel', requireAdminPermission('finance.contractFunding.execute'), validateContractPaymentCancellation, cancelAdminContractPayment);
 adminRouter.post('/contracts/:contractId/confirm-completion', requireAdminPermission('contracts.complete'), confirmAdminCompletion);
 adminRouter.patch('/jobs/:jobId', requireAdminPermission('jobs.edit'), updateJob);
 adminRouter.patch('/jobs/:jobId/approve', requireAdminPermission('jobs.moderate'), approveJob);

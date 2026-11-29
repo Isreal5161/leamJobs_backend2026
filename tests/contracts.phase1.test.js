@@ -145,7 +145,13 @@ beforeEach(() => {
       [otherSeekerId]: 'SEEKER',
     };
     const role = roleById[where.id];
-    return role ? { isActive: true, role } : null;
+    return role ? {
+      isActive: true,
+      role,
+      ...(role === 'EMPLOYER'
+        ? { phone: '+2348000000000', employerProfile: { companyName: 'LeamJobs Test Company' } }
+        : {}),
+    } : null;
   });
   mockPrisma.application.findFirst.mockResolvedValue(null);
   mockPrisma.application.update.mockResolvedValue(applicationDetail());

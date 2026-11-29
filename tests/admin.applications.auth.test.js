@@ -205,7 +205,9 @@ beforeEach(() => {
     return {
       id: where.id,
       role: where.id === adminId ? 'ADMIN' : 'EMPLOYER',
-      employerProfile: { id: 'leamjobs-profile', companyName: 'LeamJobs' },
+      ...(where.id === adminId
+        ? {}
+        : { phone: '+2348000000000', employerProfile: { id: 'leamjobs-profile', companyName: 'LeamJobs' } }),
     };
   });
   mockPrisma.employerProfile.upsert.mockResolvedValue({ id: 'leamjobs-profile', userId: leamJobsEmployerId, companyName: 'LeamJobs' });
