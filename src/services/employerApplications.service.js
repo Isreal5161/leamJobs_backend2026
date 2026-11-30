@@ -560,6 +560,7 @@ export const updateEmployerApplicationStatus = async (employerId, jobId, applica
             employerCompletionConfirmedAt: true,
             escrow: {
               select: {
+                id: true,
                 freelanceContractId: true,
                 cancelledAt: true,
                 status: true,
@@ -589,31 +590,7 @@ export const updateEmployerApplicationStatus = async (employerId, jobId, applica
         : await findContractFundingPayments(transaction, contract.id),
       safelyCancelled: await isSafelyCancelledContract(transaction, contract),
     })));
-    const blockingContract = auditedFreelanceContracts.find((contract) => {
-      const {
-        disputes = [],
-        ledgerEntries = [],
-        freelanceDetails,
-        unescrowedFundingPayments,
-        safelyCancelled,
-      } = contract;
-      const escrow = freelanceDetails?.escrow;
-      const payments = escrow?.payments ?? [];
-      const hasFinancialActivity = payments.length > 0
-        || unescrowedFundingPayments.length > 0
-        || disputes.length > 0
-        || ledgerEntries.length > 0
-        || (escrow && (
-          new Prisma.Decimal(escrow.fundedAmount ?? 0).gt(0)
-          || new Prisma.Decimal(escrow.releasedAmount ?? 0).gt(0)
-          || new Prisma.Decimal(escrow.refundedAmount ?? 0).gt(0)
-          || Boolean(escrow.fundedAt || escrow.releasedAt)
-          || (escrow.refunds ?? []).length > 0
-          || (escrow.disputes ?? []).length > 0
-          || (escrow.ledgerEntries ?? []).length > 0
-        ));
-      return !safelyCancelled || hasFinancialActivity;
-    });
+    const blockingContract = auditedFreelanceContracts.find(({ safelyCancelled }) => !safelyCancelled);
     if (blockingContract) {
       const escrow = blockingContract.freelanceDetails?.escrow;
       const statuses = [
