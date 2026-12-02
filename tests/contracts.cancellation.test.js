@@ -231,6 +231,7 @@ test('cancels an eligible contract with no escrow without creating one', async (
         { metadata: { path: ['contractId'], equals: contractId } },
         { providerReference: { startsWith: `leamjobs_${contractId}_` } },
       ],
+      paymentType: 'CONTRACT_FUNDING',
     },
   }));
 });
@@ -268,6 +269,7 @@ test('locks funding-payment matches with an int4 LEFT length and preserves both 
         { metadata: { path: ['contractId'], equals: contractId } },
         { providerReference: { startsWith: providerReferencePrefix } },
       ],
+      paymentType: 'CONTRACT_FUNDING',
     },
     select: { id: true, status: true, escrowId: true, providerReference: true },
     orderBy: { createdAt: 'desc' },

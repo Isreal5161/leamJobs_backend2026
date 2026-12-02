@@ -134,6 +134,8 @@ const listSelect = {
   contract: {
     select: {
       id: true,
+      jobId: true,
+      seekerId: true,
       employerId: true,
       type: true,
       status: true,
@@ -514,6 +516,9 @@ export const updateEmployerApplicationStatus = async (employerId, jobId, applica
       });
       return mapApplicationDetailWithSubscription(existing);
     }
+    if (!['APPLIED', 'REVIEWING', 'SHORTLISTED', 'INTERVIEW'].includes(application.status)) {
+      throw new ContractJobSelectionError('This application is not eligible for selection');
+    }
 
     const otherAcceptedApplication = await transaction.application.findFirst({
       where: {
@@ -541,6 +546,7 @@ export const updateEmployerApplicationStatus = async (employerId, jobId, applica
         jobId: true,
         seekerId: true,
         employerId: true,
+        type: true,
         status: true,
         cancelledAt: true,
         completedAt: true,
@@ -590,7 +596,10 @@ export const updateEmployerApplicationStatus = async (employerId, jobId, applica
         : await findContractFundingPayments(transaction, contract.id),
       safelyCancelled: await isSafelyCancelledContract(transaction, contract),
     })));
-    const blockingContract = auditedFreelanceContracts.find(({ safelyCancelled }) => !safelyCancelled);
+    const blockingContract = auditedFreelanceContracts.find(({ safelyCancelled, unescrowedFundingPayments }) => (
+      !safelyCancelled
+      || (unescrowedFundingPayments?.length ?? 0) > 0
+    ));
     if (blockingContract) {
       const escrow = blockingContract.freelanceDetails?.escrow;
       const statuses = [
@@ -735,7 +744,7 @@ export const selectContractJobApplication = async (employerId, jobId, applicatio
       throw new ContractJobSelectionError('Another candidate has already been selected for this job.');
     }
     if (application.contract) throw new ContractJobSelectionError('This application already has an engagement');
-    if (!['APPLIED', 'REVIEWING', 'SHORTLISTED', 'INTERVIEW', 'PAYMENT_PENDING'].includes(application.status)) {
+    if (!['APPLIED', 'REVIEWING', 'SHORTLISTED', 'INTERVIEW'].includes(application.status)) {
       throw new ContractJobSelectionError('This application is not eligible for selection');
     }
 

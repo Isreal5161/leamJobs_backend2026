@@ -316,6 +316,7 @@ test('Admin can cancel the reported unfunded LeamJobs FREELANCE_PROJECT in the P
         { metadata: { path: ['contractId'], equals: contract.id } },
         { providerReference: { startsWith: `leamjobs_${contract.id}_` } },
       ],
+      paymentType: 'CONTRACT_FUNDING',
     },
   }));
 });
@@ -404,6 +405,7 @@ test('Admin cancellation allows a clean unfunded Contract Job with no payment re
         { metadata: { path: ['contractId'], equals: contractId } },
         { providerReference: { startsWith: `leamjobs_${contractId}_` } },
       ],
+      paymentType: 'CONTRACT_FUNDING',
     },
   }));
   expect(mockPrisma.contract.update).toHaveBeenCalledWith({

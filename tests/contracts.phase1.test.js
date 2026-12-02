@@ -125,6 +125,7 @@ const mockPrisma = {
   financialLedgerEntry: { findFirst: jest.fn() },
   financialAuditLog: { findFirst: jest.fn() },
   dispute: { findFirst: jest.fn() },
+  providerWebhookEvent: { findFirst: jest.fn() },
   platformFeeConfiguration: { findUnique: jest.fn() },
   $transaction: jest.fn(),
   $queryRaw: jest.fn(),
@@ -134,6 +135,7 @@ jest.unstable_mockModule('../src/config/database.js', () => ({ prisma: mockPrism
 
 const { default: app } = await import('../src/app.js');
 const { mapContract } = await import('../src/services/contract.service.js');
+const { updateEmployerApplicationStatus } = await import('../src/services/employerApplications.service.js');
 
 beforeEach(() => {
   jest.clearAllMocks();
@@ -161,6 +163,7 @@ beforeEach(() => {
   mockPrisma.financialLedgerEntry.findFirst.mockResolvedValue(null);
   mockPrisma.financialAuditLog.findFirst.mockResolvedValue(null);
   mockPrisma.dispute.findFirst.mockResolvedValue(null);
+  mockPrisma.providerWebhookEvent.findFirst.mockResolvedValue(null);
   mockPrisma.contract.create.mockResolvedValue({ id: contractId });
   mockPrisma.platformFeeConfiguration.findUnique.mockResolvedValue({ percentage: new Prisma.Decimal('5.00'), isActive: true });
   mockPrisma.$transaction.mockImplementation(async (callback) => callback(mockPrisma));
@@ -252,6 +255,33 @@ describe('Phase 1 freelance contract acceptance', () => {
     expect(mockPrisma.contract.create).not.toHaveBeenCalled();
   });
 
+  test('ordinary job applications can be accepted without freelance eligibility checks', async () => {
+    const ordinaryApplication = {
+      ...acceptanceApplication,
+      job: {
+        ...acceptanceApplication.job,
+        jobType: 'NORMAL_EMPLOYMENT',
+        engagementType: 'FULL_TIME',
+        freelanceCompensation: null,
+      },
+    };
+    mockPrisma.application.findFirst
+      .mockResolvedValueOnce({ id: applicationId, contract: null, job: ordinaryApplication.job })
+      .mockResolvedValueOnce(ordinaryApplication);
+    mockPrisma.application.update.mockResolvedValue(applicationDetail('ACCEPTED'));
+
+    const result = await updateEmployerApplicationStatus(employerId, jobId, applicationId, 'ACCEPTED');
+
+    expect(mockPrisma.application.update).toHaveBeenCalledWith(expect.objectContaining({
+      where: { id: applicationId },
+      data: { status: 'ACCEPTED' },
+    }));
+    expect(result.status).toBe('ACCEPTED');
+    expect(mockPrisma.contract.findMany).not.toHaveBeenCalled();
+    expect(mockPrisma.contract.create).not.toHaveBeenCalled();
+    expect(mockPrisma.escrow.create).not.toHaveBeenCalled();
+  });
+
   test('repeated freelance acceptance reuses the existing application contract', async () => {
     mockPrisma.application.findFirst
       .mockResolvedValueOnce({ id: applicationId })
@@ -264,6 +294,21 @@ describe('Phase 1 freelance contract acceptance', () => {
       .send({ status: 'ACCEPTED' });
 
     expect(response.status).toBe(200);
+    expect(mockPrisma.contract.create).not.toHaveBeenCalled();
+    expect(mockPrisma.escrow.create).not.toHaveBeenCalled();
+  });
+
+  test('PAYMENT_PENDING is not eligible for freelance selection', async () => {
+    mockPrisma.application.findFirst
+      .mockResolvedValueOnce({ id: applicationId, contract: null })
+      .mockResolvedValueOnce({ ...acceptanceApplication, status: 'PAYMENT_PENDING' });
+
+    const response = await request(app)
+      .patch(`/api/employer/jobs/${jobId}/applications/${applicationId}/status`)
+      .set('Authorization', `Bearer ${token('EMPLOYER', employerId)}`)
+      .send({ status: 'ACCEPTED' });
+
+    expect(response.status).toBe(409);
     expect(mockPrisma.contract.create).not.toHaveBeenCalled();
     expect(mockPrisma.escrow.create).not.toHaveBeenCalled();
   });
@@ -380,6 +425,9 @@ describe('Phase 1 freelance contract acceptance', () => {
     expect(response.status).toBe(200);
     expect(mockPrisma.contract.findMany).toHaveBeenCalledWith(expect.objectContaining({
       select: expect.objectContaining({
+        type: true,
+        jobId: true,
+        seekerId: true,
         completedAt: true,
         endedAt: true,
         job: { select: { id: true, employerId: true, jobType: true, engagementType: true } },
@@ -400,6 +448,7 @@ describe('Phase 1 freelance contract acceptance', () => {
           { metadata: { path: ['contractId'], equals: contractId } },
           { providerReference: { startsWith: `leamjobs_${contractId}_` } },
         ],
+        paymentType: 'CONTRACT_FUNDING',
       },
     }));
     expect(mockPrisma.contract.create).toHaveBeenCalledTimes(1);
@@ -411,6 +460,38 @@ describe('Phase 1 freelance contract acceptance', () => {
     }));
     expect(mockPrisma.contract.update).not.toHaveBeenCalled();
     expect(mockPrisma.escrow.create).toHaveBeenCalledTimes(1);
+  });
+
+  test('a safely cancelled no-escrow contract remains blocked by an unprocessed payment webhook', async () => {
+    mockPrisma.application.findFirst
+      .mockResolvedValueOnce({ id: secondApplicationId, contract: null })
+      .mockResolvedValueOnce({ ...acceptanceApplication, id: secondApplicationId, seekerId: otherSeekerId, seeker: { id: otherSeekerId } })
+      .mockResolvedValueOnce(null);
+    mockPrisma.contract.findMany.mockResolvedValueOnce([{
+      id: contractId,
+      jobId,
+      employerId,
+      seekerId,
+      applicationId,
+      type: 'FREELANCE_PROJECT',
+      status: 'CANCELLED',
+      cancelledAt: timestamps.updatedAt,
+      application: { id: applicationId, jobId, seekerId, status: 'REJECTED' },
+      job: { id: jobId, employerId, jobType: 'FREELANCE_PROJECT', engagementType: 'FREELANCE' },
+      disputes: [],
+      ledgerEntries: [],
+      freelanceDetails: { contractId, workStatus: 'CANCELLED', escrow: null },
+    }]);
+    mockPrisma.providerWebhookEvent.findFirst.mockResolvedValueOnce({ id: 'pending-webhook' });
+
+    const response = await request(app)
+      .patch(`/api/employer/jobs/${jobId}/applications/${secondApplicationId}/status`)
+      .set('Authorization', `Bearer ${token('EMPLOYER', employerId)}`)
+      .send({ status: 'ACCEPTED' });
+
+    expect(response.status).toBe(409);
+    expect(mockPrisma.contract.create).not.toHaveBeenCalled();
+    expect(mockPrisma.escrow.create).not.toHaveBeenCalled();
   });
 
   test('a recorded attempt on a cancelled no-escrow contract still blocks replacement', async () => {

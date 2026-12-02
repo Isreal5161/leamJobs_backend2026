@@ -198,7 +198,10 @@ export const findContractFundingPayments = async (client, contractId, { lock = f
   }
 
   return client.payment.findMany({
-    where: contractPaymentHistoryWhere(contractId),
+    where: {
+      ...contractPaymentHistoryWhere(contractId),
+      paymentType: 'CONTRACT_FUNDING',
+    },
     select: { id: true, status: true, escrowId: true, providerReference: true },
     orderBy: { createdAt: 'desc' },
   });
@@ -351,8 +354,12 @@ export const isSafelyCancelledContract = async (client, contract) => {
     && contractTypeMatchesJob(contract)
     && (!escrow || (escrow.status === 'CANCELLED' && Boolean(escrow.cancelledAt)))
     && !escrowHasFinancialActivity(escrow);
-  return validLifecycle
-    && !(await hasContractFinancialHistory(client, contract.id, escrow?.id));
+  if (!validLifecycle) return false;
+  const [financialHistory, pendingWebhook] = await Promise.all([
+    hasContractFinancialHistory(client, contract.id, escrow?.id),
+    hasPendingContractWebhook(client, contract.id),
+  ]);
+  return !financialHistory && !pendingWebhook;
 };
 
 export const canReapplyAfterCancelledContracts = async (client, applications) => {

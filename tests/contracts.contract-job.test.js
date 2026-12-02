@@ -182,6 +182,7 @@ const mockPrisma = {
   financialLedgerEntry: { createMany: jest.fn(), findFirst: jest.fn() },
   financialAuditLog: { findFirst: jest.fn() },
   dispute: { findFirst: jest.fn() },
+  providerWebhookEvent: { findFirst: jest.fn() },
   wallet: { update: jest.fn(), upsert: jest.fn().mockResolvedValue({ id: 'usd-wallet', currency: 'USD' }) },
   platformFeeConfiguration: { findUnique: jest.fn() },
   $transaction: jest.fn(),
@@ -250,6 +251,7 @@ beforeEach(() => {
   mockPrisma.financialLedgerEntry.findFirst.mockResolvedValue(null);
   mockPrisma.financialAuditLog.findFirst.mockResolvedValue(null);
   mockPrisma.dispute.findFirst.mockResolvedValue(null);
+  mockPrisma.providerWebhookEvent.findFirst.mockResolvedValue(null);
   mockPrisma.payment.create.mockImplementation(async ({ data }) => {
     storedPayment = { ...payment(), ...data };
     return storedPayment;
@@ -532,6 +534,9 @@ test('a cancelled freelance selection permits a separate replacement contract', 
   });
   expect(mockPrisma.contract.findMany).toHaveBeenCalledWith(expect.objectContaining({
     select: expect.objectContaining({
+      type: true,
+      jobId: true,
+      seekerId: true,
       freelanceDetails: {
         select: expect.objectContaining({
           escrow: { select: expect.objectContaining({ id: true }) },
