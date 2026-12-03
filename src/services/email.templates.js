@@ -23,22 +23,58 @@ const logoUrl = () => `${frontendBaseUrl()}/leamjobs-2.png`;
 
 const layout = ({ heading, body, ctaLabel, ctaUrl, unsubscribeUrl, isMarketing, isInterview }) => `<!doctype html>
 <html lang="en">
-<head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>${escapeHtml(heading)}</title></head>
-<body style="margin:0;background:${isInterview ? '#f5f4fb' : '#f4f7f5'};color:#1d2924;font-family:Arial,sans-serif;line-height:1.6">
-  <div style="max-width:620px;width:100%;margin:0 auto;background:transparent">
-    <div style="background:#fff;color:#1d2924;padding:18px 24px;border-radius:10px 10px 0 0;box-sizing:border-box;width:100%;margin:0">
-      <img src="${escapeHtml(logoUrl())}" alt="LeamJobs" style="display:block;width:auto;height:28px;border:0;max-width:160px;" />
-    </div>
-    <main style="background:#fff;padding:0;border:1px solid #dce7e1;border-top:0;border-radius:0 0 10px 10px;box-sizing:border-box;width:100%">
-      <div style="padding:28px 32px 34px;box-sizing:border-box;width:100%">
-      <h1 style="margin:8px 0 18px;font-size:24px;line-height:1.25;color:${isInterview ? '#322F6A' : '#17352b'}">${escapeHtml(heading)}</h1>
-      ${body}
-      ${ctaLabel && ctaUrl ? `<p style="margin:26px 0"><a href="${escapeHtml(ctaUrl)}" style="display:inline-block;background:${isInterview ? '#EF5036' : '#d79a3d'};color:${isInterview ? '#fff' : '#1d2924'};text-decoration:none;font-weight:700;padding:12px 18px;border-radius:6px">${escapeHtml(ctaLabel)}</a></p>` : ''}
-      <p style="margin:28px 0 0;color:#63736c;font-size:13px">${isMarketing ? 'You are receiving this optional LeamJobs job-update email.' : 'You are receiving this important LeamJobs account or service message.'}</p>
-      </div>
-    </main>
-    <p style="padding:16px 8px;color:#718078;font-size:12px">LeamJobs support: support@leamjobs.com${unsubscribeUrl ? ` · <a href="${escapeHtml(unsubscribeUrl)}">Unsubscribe from marketing emails</a>` : ''}</p>
-  </div>
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width,initial-scale=1">
+  <meta name="color-scheme" content="light">
+  <meta name="supported-color-schemes" content="light">
+  <title>${escapeHtml(heading)}</title>
+  <style>
+    @media screen and (max-width:640px) {
+      .email-outer { padding:16px 10px !important; }
+      .email-pad { padding-left:22px !important; padding-right:22px !important; }
+    }
+  </style>
+</head>
+<body style="margin:0;padding:0;background-color:#f3f6f5;color:#26332e;font-family:Arial,Helvetica,sans-serif;line-height:1.6">
+  <table role="presentation" width="100%" cellpadding="0" cellspacing="0" border="0" bgcolor="#f3f6f5" style="width:100%;border-collapse:collapse;background-color:#f3f6f5">
+    <tr>
+      <td class="email-outer" align="center" style="padding:32px 16px">
+        <table role="presentation" width="620" cellpadding="0" cellspacing="0" border="0" style="width:100%;max-width:620px;border-collapse:separate;border-spacing:0">
+          <tr>
+            <td class="email-pad" bgcolor="#ffffff" style="background-color:#ffffff!important;color:#26332e;padding:22px 32px;border:1px solid #e1e9e5;border-bottom:0;border-radius:12px 12px 0 0">
+              <img src="${escapeHtml(logoUrl())}" alt="LeamJobs" width="146" style="display:block;width:146px;max-width:100%;height:auto;border:0;outline:none;text-decoration:none" />
+            </td>
+          </tr>
+          <tr>
+            <td height="4" bgcolor="${isInterview ? '#373278' : '#f0523c'}" style="height:4px;line-height:4px;font-size:0;background-color:${isInterview ? '#373278' : '#f0523c'}">&nbsp;</td>
+          </tr>
+          <tr>
+            <td class="email-pad" bgcolor="#ffffff" style="background-color:#ffffff!important;color:#26332e;padding:34px 40px 38px;border-left:1px solid #e1e9e5;border-right:1px solid #e1e9e5">
+              <p style="margin:0 0 10px;color:${isInterview ? '#373278' : '#d84735'};font-size:11px;line-height:1.4;font-weight:700;letter-spacing:1.2px;text-transform:uppercase">${isInterview ? 'INTERVIEW DETAILS' : 'LEAMJOBS UPDATE'}</p>
+              <h1 style="margin:0 0 20px;color:${isInterview ? '#322f6a' : '#17352b'};font-size:26px;line-height:1.25;font-weight:700">${escapeHtml(heading)}</h1>
+              <div style="color:#3f4d47;font-size:15px;line-height:1.7;overflow-wrap:anywhere">
+                ${body}
+              </div>
+              ${ctaLabel && ctaUrl ? `<table role="presentation" cellpadding="0" cellspacing="0" border="0" style="margin:26px 0 4px;border-collapse:separate">
+                <tr>
+                  <td align="center" bgcolor="#f0523c" style="background-color:#f0523c;border-radius:6px">
+                    <a href="${escapeHtml(ctaUrl)}" style="display:inline-block;padding:13px 20px;color:#ffffff;text-decoration:none;font-size:14px;line-height:1.2;font-weight:700;border-radius:6px">${escapeHtml(ctaLabel)}</a>
+                  </td>
+                </tr>
+              </table>` : ''}
+              <p style="margin:28px 0 0;padding-top:18px;border-top:1px solid #edf1ef;color:#687770;font-size:13px;line-height:1.6">${isMarketing ? 'You are receiving this optional LeamJobs job-update email.' : 'You are receiving this important LeamJobs account or service message.'}</p>
+            </td>
+          </tr>
+          <tr>
+            <td class="email-pad" bgcolor="#ffffff" style="background-color:#ffffff!important;padding:0 40px 24px;border:1px solid #e1e9e5;border-top:0;border-radius:0 0 12px 12px;color:#687770;font-size:12px;line-height:1.7">
+              LeamJobs support: <a href="mailto:support@leamjobs.com" style="color:#52645b;text-decoration:underline">support@leamjobs.com</a>${unsubscribeUrl ? ` <span style="color:#a1aca6">|</span> <a href="${escapeHtml(unsubscribeUrl)}" style="color:#52645b;text-decoration:underline">Unsubscribe from marketing emails</a>` : ''}
+            </td>
+          </tr>
+        </table>
+      </td>
+    </tr>
+  </table>
 </body>
 </html>`;
 

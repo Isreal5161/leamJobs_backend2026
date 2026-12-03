@@ -82,13 +82,24 @@ test('keeps trusted absolute URLs and resolves relative CTA fallbacks to product
   expect(fallback.text).toContain('https://leamjobs.com/employer/verification');
 });
 
-test('uses the LeamJobs logo in the email header and removes the full-width margin gap on mobile', () => {
-  const email = renderEmailTemplate('EMPLOYER_VERIFICATION_APPROVED', { title: 'Approved', message: 'Your verification is approved.' });
+test('uses an email-client-safe white brand header and responsive layout', () => {
+  const email = renderEmailTemplate('PROMOTIONAL_CAMPAIGN', {
+    title: 'Approved',
+    message: 'Your verification is approved.',
+    link: '/employer/verification',
+    linkLabel: 'View status',
+    unsubscribeUrl: 'https://leamjobs.com/unsubscribe/test',
+  });
   expect(email.html).toContain('https://leamjobs.com/leamjobs-2.png');
-  expect(email.html).toContain('<div style="background:#fff;color:#1d2924;padding:18px 24px;');
+  expect(email.html).toContain('<td class="email-pad" bgcolor="#ffffff" style="background-color:#ffffff!important;');
+  expect(email.html).toContain('<meta name="color-scheme" content="light">');
+  expect(email.html).toContain('role="presentation" width="100%"');
+  expect(email.html).toContain('.email-pad { padding-left:22px !important; padding-right:22px !important; }');
+  expect(email.html).toContain('View status</a>');
+  expect(email.html).toContain('Unsubscribe from marketing emails</a>');
   expect(email.html).toContain('width:100%');
-  expect(email.html).toContain('margin:8px 0 18px');
 
   const interviewEmail = renderEmailTemplate('INTERVIEW_SCHEDULED', { title: 'Interview', message: 'Your interview is scheduled.' });
-  expect(interviewEmail.html).toContain('<div style="background:#fff;color:#1d2924;padding:18px 24px;');
+  expect(interviewEmail.html).toContain('<td class="email-pad" bgcolor="#ffffff" style="background-color:#ffffff!important;');
+  expect(interviewEmail.html).toContain('INTERVIEW DETAILS');
 });
