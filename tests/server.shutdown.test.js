@@ -7,6 +7,8 @@ const mockScheduleHandles = [];
 const mockDisconnectDatabase = jest.fn().mockResolvedValue(undefined);
 const mockProcessJobAlerts = jest.fn();
 const mockProcessPendingRecovery = jest.fn();
+const mockCloseEmailTransport = jest.fn();
+const mockWaitForActiveEmailDispatches = jest.fn().mockResolvedValue([]);
 const mockServerClose = jest.fn();
 const mockHandlers = {};
 const mockServer = { close: mockServerClose };
@@ -36,6 +38,10 @@ jest.unstable_mockModule('../src/services/jobAlerts.service.js', () => ({
 }));
 jest.unstable_mockModule('../src/services/contractPayment.service.js', () => ({
   processPendingContractWebhookEvents: mockProcessPendingRecovery,
+}));
+jest.unstable_mockModule('../src/services/email.service.js', () => ({
+  closeEmailTransport: mockCloseEmailTransport,
+  waitForActiveEmailDispatches: mockWaitForActiveEmailDispatches,
 }));
 
 test('shutdown stops cron and waits for active scheduled work before disconnecting', async () => {
@@ -68,6 +74,8 @@ test('shutdown stops cron and waits for active scheduled work before disconnecti
     finishRecovery();
     await mockHandlers.serverClose;
 
+    expect(mockWaitForActiveEmailDispatches).toHaveBeenCalledTimes(1);
+    expect(mockCloseEmailTransport).toHaveBeenCalledTimes(1);
     expect(mockDisconnectDatabase).toHaveBeenCalledTimes(1);
     expect(exitSpy).toHaveBeenCalledWith(0);
   } finally {

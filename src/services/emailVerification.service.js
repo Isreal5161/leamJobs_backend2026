@@ -1,7 +1,7 @@
 import crypto from 'node:crypto';
 import { prisma } from '../config/database.js';
 import { env } from '../config/env.js';
-import { EMAIL_TYPES, queueEmail } from './email.service.js';
+import { dispatchEmailDelivery, EMAIL_TYPES, queueEmail } from './email.service.js';
 import { createAuthenticatedSession } from './authSession.service.js';
 
 const CODE_LENGTH = 6;
@@ -54,6 +54,13 @@ const getUserForVerification = async (email) => {
 };
 
 export const createEmailVerificationChallenge = async (userIdOrEmail, maybeEmail) => {
+  const requestStartedAt = Date.now();
+  const requestId = crypto.randomUUID();
+  console.info('Email verification stage', {
+    stage: 'requested',
+    requestId,
+    timestamp: new Date(requestStartedAt).toISOString(),
+  });
   const user = typeof userIdOrEmail === 'string' && maybeEmail
     ? await prisma.user.findUnique({ where: { email: String(maybeEmail).trim().toLowerCase() }, select: { id: true, email: true, firstName: true, isActive: true, isVerified: true, role: true } })
     : await prisma.user.findUnique({ where: { id: String(userIdOrEmail) }, select: { id: true, email: true, firstName: true, isActive: true, isVerified: true, role: true } });
@@ -63,19 +70,18 @@ export const createEmailVerificationChallenge = async (userIdOrEmail, maybeEmail
   }
 
   const code = buildVerificationCode();
+  const codeGeneratedAt = Date.now();
   const now = new Date();
   const codeHash = hashCode(code);
   const expiresAt = new Date(Date.now() + getCodeExpiryMinutes() * 60 * 1000);
   const cooldownMs = getResendCooldownSeconds() * 1000;
   const cooldownThreshold = new Date(now.getTime() - cooldownMs);
+  let delivery = null;
+  let challengeStoredAt = null;
+  let emailQueuedAt = null;
 
   try {
-    return await prisma.$transaction(async (transaction) => {
-      const existing = await transaction.emailVerificationCode.findUnique({
-        where: { userId: user.id },
-        select: { id: true, lastSentAt: true },
-      });
-
+    const result = await prisma.$transaction(async (transaction) => {
       const updated = await transaction.emailVerificationCode.updateMany({
         where: {
           userId: user.id,
@@ -95,7 +101,8 @@ export const createEmailVerificationChallenge = async (userIdOrEmail, maybeEmail
       });
 
       if (updated.count === 1) {
-        await queueEmail({
+        challengeStoredAt = Date.now();
+        delivery = await queueEmail({
           client: transaction,
           recipientUserId: user.id,
           emailType: EMAIL_TYPES.EMAIL_VERIFICATION_CODE,
@@ -103,6 +110,7 @@ export const createEmailVerificationChallenge = async (userIdOrEmail, maybeEmail
           recipientEmail: user.email,
           context: buildVerificationEmailContext(code, user.role),
         });
+        emailQueuedAt = Date.now();
         return { success: true, message: 'A verification code has been sent to your email address.' };
       }
 
@@ -137,7 +145,8 @@ export const createEmailVerificationChallenge = async (userIdOrEmail, maybeEmail
         throw error;
       }
 
-      await queueEmail({
+      challengeStoredAt = Date.now();
+      delivery = await queueEmail({
         client: transaction,
         recipientUserId: user.id,
         emailType: EMAIL_TYPES.EMAIL_VERIFICATION_CODE,
@@ -145,9 +154,34 @@ export const createEmailVerificationChallenge = async (userIdOrEmail, maybeEmail
         recipientEmail: user.email,
         context: buildVerificationEmailContext(code, user.role),
       });
+      emailQueuedAt = Date.now();
 
       return { success: true, message: 'A verification code has been sent to your email address.' };
     });
+    if (delivery?.id) {
+      console.info('Email verification stage', {
+        stage: 'code_generated',
+        requestId,
+        timestamp: new Date(codeGeneratedAt).toISOString(),
+        elapsedMs: codeGeneratedAt - requestStartedAt,
+      });
+      console.info('Email verification stage', {
+        stage: 'challenge_stored',
+        requestId,
+        deliveryId: delivery.id,
+        timestamp: new Date(challengeStoredAt).toISOString(),
+        elapsedMs: challengeStoredAt - requestStartedAt,
+      });
+      console.info('Email verification stage', {
+        stage: 'email_queued',
+        requestId,
+        deliveryId: delivery.id,
+        timestamp: new Date(emailQueuedAt).toISOString(),
+        elapsedMs: emailQueuedAt - requestStartedAt,
+      });
+      void dispatchEmailDelivery(delivery.id);
+    }
+    return result;
   } catch (error) {
     if (error?.code === 'P2002') {
       return { success: false, message: `Please wait ${getResendCooldownSeconds()} seconds before requesting a new code.` };

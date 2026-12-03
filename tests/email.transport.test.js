@@ -14,20 +14,33 @@ process.env.EMAIL_FROM = 'noreply@example.com';
 
 const mockPrisma = { emailDelivery: { update: jest.fn() } };
 const sendMail = jest.fn();
-const createTransport = jest.fn(() => ({ sendMail }));
+const close = jest.fn();
+const createTransport = jest.fn(() => ({ sendMail, close }));
 jest.unstable_mockModule('../src/config/database.js', () => ({ prisma: mockPrisma }));
 jest.unstable_mockModule('nodemailer', () => ({ default: { createTransport } }));
 
-const { isEmailEnabled, sendEmailDelivery } = await import('../src/services/email.service.js');
+const { closeEmailTransport, isEmailEnabled, sendEmailDelivery } = await import('../src/services/email.service.js');
 
-afterEach(() => jest.clearAllMocks());
+afterEach(() => {
+  closeEmailTransport();
+  jest.clearAllMocks();
+});
 
 test('uses Namecheap-compatible SMTP configuration and marks successful delivery', async () => {
   sendMail.mockResolvedValue({ messageId: 'message-1' });
   mockPrisma.emailDelivery.update.mockResolvedValue({ id: 'delivery-1', status: 'SENT' });
   expect(isEmailEnabled()).toBe(true);
   await expect(sendEmailDelivery({ id: 'delivery-1', attempts: 0, recipientEmail: 'user@example.com', subject: 'Hello', html: '<p>Hello</p>', text: 'Hello', emailType: 'NEW_MESSAGE' }, mockPrisma)).resolves.toMatchObject({ status: 'SENT' });
-  expect(createTransport).toHaveBeenCalledWith(expect.objectContaining({ host: 'mail.privateemail.com', port: 465, secure: true }));
+  expect(createTransport).toHaveBeenCalledWith(expect.objectContaining({
+    host: 'mail.privateemail.com',
+    port: 465,
+    secure: true,
+    pool: true,
+    maxConnections: 2,
+    connectionTimeout: 10_000,
+    greetingTimeout: 10_000,
+    socketTimeout: 30_000,
+  }));
   expect(sendMail).toHaveBeenCalledWith(expect.objectContaining({ to: 'user@example.com', subject: 'Hello' }));
 });
 

@@ -29,6 +29,8 @@ const {
   isEmailEnabled,
   queueEmail,
   sendEmailDelivery,
+  processEmailDeliveryById,
+  dispatchEmailDelivery,
   processPendingEmails,
   createUnsubscribeToken,
   verifyUnsubscribeToken,
@@ -529,6 +531,104 @@ test('workers cannot both claim the same delivery', async () => {
 
   expect(mockPrisma.emailDelivery.updateMany).toHaveBeenCalledTimes(2);
   expect(mockSendMail).toHaveBeenCalledTimes(1);
+});
+
+test('immediately processes one queued verification email and atomically prevents duplicate sends', async () => {
+  env.EMAIL_ENABLED = true;
+  env.EMAIL_HOST = 'smtp.invalid';
+  env.EMAIL_USER = 'test-user';
+  env.EMAIL_PASSWORD = 'test-password';
+  const delivery = {
+    id: 'verification-delivery',
+    recipientUserId: 'user-verification',
+    recipientEmail: 'verify@example.com',
+    emailType: 'EMAIL_VERIFICATION_CODE',
+    eventKey: 'email-verification:test-event',
+    status: 'PENDING',
+    attempts: 0,
+    nextAttemptAt: new Date(Date.now() - 1000),
+    createdAt: new Date(),
+    updatedAt: new Date(),
+  };
+  mockPrisma.emailDelivery.findUnique.mockResolvedValue(delivery);
+  let claims = 0;
+  mockPrisma.emailDelivery.updateMany.mockImplementation(async () => ({ count: claims++ === 0 ? 1 : 0 }));
+  mockPrisma.emailDelivery.update.mockImplementation(async ({ data }) => ({ ...delivery, ...data }));
+  mockSendMail.mockResolvedValue({ accepted: ['verify@example.com'], rejected: [] });
+
+  const results = await Promise.all([
+    processEmailDeliveryById(delivery.id, mockPrisma),
+    processEmailDeliveryById(delivery.id, mockPrisma),
+  ]);
+
+  expect(results.filter((result) => result.status === 'SENT')).toHaveLength(1);
+  expect(results.filter((result) => result.reason === 'ALREADY_CLAIMED')).toHaveLength(1);
+  expect(mockPrisma.emailDelivery.updateMany).toHaveBeenCalledTimes(2);
+  expect(mockSendMail).toHaveBeenCalledTimes(1);
+  expect(mockPrisma.emailDelivery.update).toHaveBeenLastCalledWith({
+    where: { id: delivery.id },
+    data: { status: 'SENT', sentAt: expect.any(Date), lastError: null },
+  });
+});
+
+test('immediate SMTP failure retains the queued verification email for retry', async () => {
+  env.EMAIL_ENABLED = true;
+  env.EMAIL_HOST = 'smtp.invalid';
+  env.EMAIL_USER = 'test-user';
+  env.EMAIL_PASSWORD = 'test-password';
+  const delivery = {
+    id: 'verification-retry',
+    recipientUserId: 'user-verification',
+    recipientEmail: 'verify@example.com',
+    emailType: 'EMAIL_VERIFICATION_CODE',
+    eventKey: 'email-verification:retry-event',
+    status: 'PENDING',
+    attempts: 0,
+    nextAttemptAt: new Date(Date.now() - 1000),
+    createdAt: new Date(),
+    updatedAt: new Date(),
+  };
+  mockPrisma.emailDelivery.findUnique.mockResolvedValue(delivery);
+  mockPrisma.emailDelivery.updateMany.mockResolvedValue({ count: 1 });
+  mockPrisma.emailDelivery.update.mockImplementation(async ({ data }) => ({ ...delivery, ...data }));
+  mockSendMail.mockRejectedValue(new Error('temporary SMTP failure'));
+
+  await expect(processEmailDeliveryById(delivery.id, mockPrisma)).resolves.toMatchObject({
+    processed: true,
+    status: 'FAILED',
+  });
+  expect(mockPrisma.emailDelivery.update).toHaveBeenLastCalledWith({
+    where: { id: delivery.id },
+    data: expect.objectContaining({
+      status: 'FAILED',
+      nextAttemptAt: expect.any(Date),
+    }),
+  });
+  expect(mockSendMail).toHaveBeenCalledTimes(1);
+});
+
+test('a failed immediate pickup leaves the durable delivery available to the worker', async () => {
+  env.EMAIL_ENABLED = true;
+  env.EMAIL_HOST = 'smtp.invalid';
+  env.EMAIL_USER = 'test-user';
+  env.EMAIL_PASSWORD = 'test-password';
+  mockPrisma.emailDelivery.findUnique.mockRejectedValue(new Error('temporary database failure'));
+  const errorLog = jest.spyOn(console, 'error').mockImplementation(() => {});
+
+  try {
+    await expect(dispatchEmailDelivery('verification-pending')).resolves.toMatchObject({
+      processed: false,
+      reason: 'PROCESSING_ERROR',
+    });
+    expect(mockPrisma.emailDelivery.updateMany).not.toHaveBeenCalled();
+    expect(mockSendMail).not.toHaveBeenCalled();
+    expect(errorLog).toHaveBeenCalledWith('Immediate email delivery processing failed:', expect.objectContaining({
+      deliveryId: 'verification-pending',
+      errorName: 'Error',
+    }));
+  } finally {
+    errorLog.mockRestore();
+  }
 });
 
 test('stale deliveries at the attempt cap are marked failed without another send', async () => {

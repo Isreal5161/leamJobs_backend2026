@@ -1,6 +1,6 @@
 import 'dotenv/config.js';
 import { disconnectDatabase, prisma } from '../config/database.js';
-import { processPendingEmails } from '../services/email.service.js';
+import { closeEmailTransport, processPendingEmails } from '../services/email.service.js';
 
 try {
   await prisma.$connect();
@@ -13,5 +13,6 @@ try {
   });
   process.exitCode = 1;
 } finally {
+  closeEmailTransport();
   await disconnectDatabase();
 }

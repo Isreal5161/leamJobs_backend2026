@@ -43,6 +43,7 @@ const mockPrisma = {
 };
 
 const mockQueueEmail = jest.fn().mockResolvedValue({ id: 'delivery-1' });
+const mockDispatchEmailDelivery = jest.fn().mockResolvedValue({ processed: true, status: 'SENT' });
 const mockQueueWelcomeEmail = jest.fn().mockResolvedValue({ id: 'welcome-1' });
 const hashCode = (value) => crypto.createHash('sha256').update(String(value)).digest('hex');
 
@@ -53,6 +54,7 @@ jest.unstable_mockModule('../src/services/adminCommunications.service.js', () =>
 jest.unstable_mockModule('../src/services/email.service.js', () => ({
   EMAIL_TYPES: { EMAIL_VERIFICATION_CODE: 'EMAIL_VERIFICATION_CODE' },
   queueEmail: mockQueueEmail,
+  dispatchEmailDelivery: mockDispatchEmailDelivery,
   createMarketingUnsubscribeToken: (userId) => `token:${userId}`,
   createUnsubscribeToken: (userId) => `unsubscribe:${userId}`,
   verifyUnsubscribeToken: () => true,
@@ -122,6 +124,7 @@ test('registration creates a pending unverified user and queues an email verific
     emailType: 'EMAIL_VERIFICATION_CODE',
     recipientEmail: 'ada@example.com',
   }));
+  expect(mockDispatchEmailDelivery).toHaveBeenCalledWith('delivery-1');
 });
 
 test.each(['SEEKER', 'EMPLOYER'])('duplicate registration for an existing %s account reveals no account details', async (existingRole) => {
@@ -504,6 +507,7 @@ test('resend creates and queues a verification code when an unverified account h
     recipientUserId: 'legacy-user',
     recipientEmail: 'legacy@example.com',
   }));
+  expect(mockDispatchEmailDelivery).toHaveBeenCalledWith('delivery-1');
 });
 
 test('verification resend response is the same for unknown and already verified email addresses', async () => {
@@ -554,7 +558,7 @@ test('verification failures use the same response for unknown users and incorrec
 });
 
 // This test is intentionally aligned to the backend-only requirement: no plaintext code should be exposed.
-test('verification challenge creation never returns a plaintext code in the payload', async () => {
+test('verification challenge creation stores only a hash and never logs or returns the plaintext code', async () => {
   const user = {
     id: 'user-5',
     email: 'safe@example.com',
@@ -565,17 +569,26 @@ test('verification challenge creation never returns a plaintext code in the payl
     isVerified: false,
   };
   mockPrisma.user.findUnique.mockResolvedValue(user);
-  mockPrisma.$transaction.mockImplementation(async (callback) => callback({
+  const transaction = {
     emailVerificationCode: {
       findUnique: jest.fn().mockResolvedValue(null),
       updateMany: jest.fn().mockResolvedValue({ count: 0 }),
       create: jest.fn().mockResolvedValue({ id: 'verification-5', userId: 'user-5' }),
     },
-  }));
+  };
+  mockPrisma.$transaction.mockImplementation(async (callback) => callback(transaction));
 
-  const result = await createEmailVerificationChallenge('user-5', 'safe@example.com');
-  expect(result.code).toBeUndefined();
-  expect(result.message).toContain('sent');
+  const infoLog = jest.spyOn(console, 'info').mockImplementation(() => {});
+  try {
+    const result = await createEmailVerificationChallenge('user-5', 'safe@example.com');
+    const generatedCode = mockQueueEmail.mock.calls.at(-1)[0].context.code;
+    expect(result.code).toBeUndefined();
+    expect(result.message).toContain('sent');
+    expect(transaction.emailVerificationCode.create.mock.calls.at(-1)[0].data.codeHash).toMatch(/^[a-f0-9]{64}$/);
+    expect(JSON.stringify(infoLog.mock.calls)).not.toContain(generatedCode);
+  } finally {
+    infoLog.mockRestore();
+  }
 });
 
 test('two concurrent verification attempts only consume one challenge', async () => {

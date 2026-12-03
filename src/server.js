@@ -5,6 +5,7 @@ import { connectDatabase, disconnectDatabase } from './config/database.js';
 import cron from 'node-cron';
 import { processJobAlerts } from './services/jobAlerts.service.js';
 import { processPendingContractWebhookEvents } from './services/contractPayment.service.js';
+import { closeEmailTransport, waitForActiveEmailDispatches } from './services/email.service.js';
 
 const PORT = env.PORT || 5000;
 const HOST = env.HOST || 'localhost';
@@ -73,6 +74,8 @@ const startServer = async () => {
       contractWebhookSchedule.stop();
       server.close(async () => {
         await Promise.all([activeJobAlertProcessing, activeContractWebhookRecovery]);
+        await waitForActiveEmailDispatches();
+        closeEmailTransport();
         await disconnectDatabase();
         console.log('Server closed');
         process.exit(0);
