@@ -644,7 +644,7 @@ export const completeGoogleRegistration = async ({ pendingId, continuationToken,
     throw error;
   }
 
-  const { finalizedUser, token } = await prisma.$transaction(async (transaction) => {
+  const { finalizedUser, token, refreshToken, expiresAt } = await prisma.$transaction(async (transaction) => {
     const consumed = await transaction.pendingOAuthRegistration.updateMany({
       where: {
         id: pendingId,
@@ -681,12 +681,14 @@ export const completeGoogleRegistration = async ({ pendingId, continuationToken,
         createdAt: true,
       },
     });
-    const sessionToken = await createAuthenticatedSession(completedUser, transaction);
-    return { finalizedUser: completedUser, token: sessionToken };
+    const session = await createAuthenticatedSession(completedUser, transaction);
+    return { finalizedUser: completedUser, ...session };
   });
 
   return {
     token,
+    refreshToken,
+    refreshTokenExpiresAt: expiresAt,
     user: finalizedUser,
   };
 };

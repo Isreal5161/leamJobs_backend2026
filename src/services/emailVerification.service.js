@@ -262,14 +262,18 @@ export const verifyEmailWithCode = async ({ email, code }, { createSession = tru
       data: { isVerified: true, isActive: true },
       select: { id: true, email: true, firstName: true, lastName: true, role: true, isVerified: true, isActive: true },
     });
-    const token = createSession ? await createAuthenticatedSession(completedUser, transaction) : null;
-    return { completedUser, token };
+    const session = createSession ? await createAuthenticatedSession(completedUser, transaction) : null;
+    return { completedUser, session };
   });
 
   return {
     success: true,
     message: 'Your email address has been verified successfully.',
-    token: result.token,
+    token: result.session?.token ?? null,
+    ...(result.session ? {
+      refreshToken: result.session.refreshToken,
+      refreshTokenExpiresAt: result.session.expiresAt,
+    } : {}),
     user: result.completedUser,
   };
 };

@@ -50,6 +50,8 @@ const createResponse = () => {
   const res = {
     status: jest.fn(),
     json: jest.fn(),
+    clearCookie: jest.fn(),
+    set: jest.fn(),
   };
   res.status.mockReturnValue(res);
   res.json.mockReturnValue(res);
@@ -74,6 +76,10 @@ test('logout revokes only the authenticated device session; the other device rem
   await logout(beforeLogout.req, response, next);
 
   expect(response.status).toHaveBeenCalledWith(200);
+  expect(response.clearCookie).toHaveBeenCalledWith('leamjobs_refresh', expect.objectContaining({
+    path: '/api/auth/refresh/session-device-a',
+  }));
+  expect(response.set).toHaveBeenCalledWith('Cache-Control', 'no-store');
   expect(mockPrisma.authSession.updateMany).toHaveBeenCalledWith({
     where: { id: 'session-device-a', userId: 'user-1', revokedAt: null },
     data: { revokedAt: expect.any(Date) },

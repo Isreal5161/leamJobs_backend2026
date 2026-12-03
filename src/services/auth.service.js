@@ -231,9 +231,9 @@ export const loginUser = async ({ email, password, role }) => {
       where: { id: user.id },
       data: { lastLogin: new Date() },
     });
-    const token = await createAuthenticatedSession(updatedUser, transaction);
+    const session = await createAuthenticatedSession(updatedUser, transaction);
 
-    return { token, user: updatedUser };
+    return { ...session, user: updatedUser };
   });
 
   return result;

@@ -257,8 +257,12 @@ test('callback URL builder rejects malformed parameters and preserves provider e
 });
 
 test('Google completion reads the continuation from HttpOnly cookie and clears it after success', async () => {
+  const sessionId = 'aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa';
+  const expiresAt = new Date(Date.now() + 60_000);
   completeGoogleRegistration.mockResolvedValue({
     token: 'access-token',
+    refreshToken: `${sessionId}.${'x'.repeat(43)}`,
+    refreshTokenExpiresAt: expiresAt,
     user: { id: 'user-1' },
   });
   const req = {
@@ -277,7 +281,25 @@ test('Google completion reads the continuation from HttpOnly cookie and clears i
   expect(res.clearCookie).toHaveBeenCalledWith('completion_cookie', expect.objectContaining({
     path: '/api/auth/google/complete',
   }));
+  expect(res.cookie).toHaveBeenCalledWith(
+    'leamjobs_refresh',
+    `${sessionId}.${'x'.repeat(43)}`,
+    expect.objectContaining({
+      httpOnly: true,
+      secure: false,
+      sameSite: 'strict',
+      path: `/api/auth/refresh/${sessionId}`,
+      expires: expiresAt,
+      maxAge: expect.any(Number),
+    }),
+  );
   expect(res.status).toHaveBeenCalledWith(200);
+  expect(res.json).toHaveBeenCalledWith({
+    success: true,
+    token: 'access-token',
+    user: { id: 'user-1' },
+  });
+  expect(JSON.stringify(res.json.mock.calls[0][0])).not.toContain('refreshToken');
 });
 
 test('Google registration status uses only the continuation cookie and disables caching', async () => {
@@ -327,6 +349,8 @@ test('Google code verification finalizes its pending OAuth registration in one s
   });
   completeGoogleRegistration.mockResolvedValue({
     token: 'final-session-token',
+    refreshToken: 'refresh-token',
+    refreshTokenExpiresAt: new Date(Date.now() + 60_000),
     user: verifiedUser,
   });
   const req = {

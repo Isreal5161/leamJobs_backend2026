@@ -8,6 +8,12 @@ import { toUserResponse } from '../utils/userResponse.js';
 import { env } from '../config/env.js';
 import { prisma } from '../config/database.js';
 import { acceptAdminInvitation } from '../services/adminStaff.service.js';
+import {
+  AUTH_REFRESH_COOKIE_NAME,
+  authRefreshCookiePath,
+  ensureRefreshCredential,
+  refreshAuthenticatedSession,
+} from '../services/authSession.service.js';
 
 const googleCookieOptions = (path) => ({
   httpOnly: true,
@@ -16,12 +22,63 @@ const googleCookieOptions = (path) => ({
   path,
 });
 
+const refreshCookieOptions = (expiresAt, sessionId) => ({
+  httpOnly: true,
+  secure: env.NODE_ENV === 'production',
+  sameSite: 'strict',
+  path: authRefreshCookiePath(sessionId),
+  expires: expiresAt,
+  maxAge: Math.max(0, expiresAt.getTime() - Date.now()),
+});
+
+const clearRefreshCookie = (res, sessionId) => res.clearCookie(AUTH_REFRESH_COOKIE_NAME, {
+  httpOnly: true,
+  secure: env.NODE_ENV === 'production',
+  sameSite: 'strict',
+  path: authRefreshCookiePath(sessionId),
+});
+
+const normalizeOrigin = (value) => {
+  try {
+    return new URL(value).origin;
+  } catch {
+    return '';
+  }
+};
+
+const allowedRefreshOrigins = new Set([
+  env.FRONTEND_URL,
+  env.FRONTEND_URL_PROD,
+  'https://leamjobs.com',
+  'https://www.leamjobs.com',
+  ...(env.NODE_ENV === 'development' || env.NODE_ENV === 'test' ? ['http://localhost:5173', 'http://localhost:4173'] : []),
+].filter(Boolean).map(normalizeOrigin));
+
+export const requireRefreshRequestOrigin = (req, res, next) => {
+  const origin = normalizeOrigin(req.get('Origin') || '');
+  if (!origin || !allowedRefreshOrigins.has(origin) || req.get('X-Refresh-Request') !== '1') {
+    return res.status(403).json({ message: 'This refresh request is not allowed.' });
+  }
+  return next();
+};
+
 const readCookie = (req, name) => {
   const cookieHeader = req.headers.cookie;
   if (typeof cookieHeader !== 'string') return '';
 
   const prefix = `${name}=`;
   const cookie = cookieHeader.split(';').map((value) => value.trim()).find((value) => value.startsWith(prefix));
+  return cookie ? cookie.slice(prefix.length) : '';
+};
+
+const readRefreshCookie = (req, sessionId) => {
+  const cookieHeader = req.headers.cookie;
+  if (typeof cookieHeader !== 'string') return '';
+
+  const prefix = `${AUTH_REFRESH_COOKIE_NAME}=`;
+  const sessionPrefix = `${sessionId}.`;
+  const cookie = cookieHeader.split(';').map((value) => value.trim())
+    .find((value) => value.startsWith(prefix) && value.slice(prefix.length).startsWith(sessionPrefix));
   return cookie ? cookie.slice(prefix.length) : '';
 };
 
@@ -72,7 +129,9 @@ export const googleRegistrationStatusController = async (req, res, next) => {
 export const login = async (req, res, next) => {
   const startedAt = Date.now();
   try {
-    const { token, user } = await loginUser(req.body);
+    const { token, user, refreshToken, refreshTokenExpiresAt } = await loginUser(req.body);
+    res.cookie(AUTH_REFRESH_COOKIE_NAME, refreshToken, refreshCookieOptions(refreshTokenExpiresAt, refreshToken.split('.')[0]));
+    res.set('Cache-Control', 'no-store');
     await padAuthResponseTime(startedAt);
     return res.status(200).json({
       success: true,
@@ -105,7 +164,49 @@ export const logout = async (req, res, next) => {
       },
       data: { revokedAt: new Date() },
     });
+    clearRefreshCookie(res, req.user.sid);
+    res.set('Cache-Control', 'no-store');
     return res.status(200).json({ success: true, message: 'Logged out successfully' });
+  } catch (error) {
+    return next(error);
+  }
+};
+
+export const refreshSession = async (req, res, next) => {
+  try {
+    const sessionId = req.params.sessionId;
+    if (!/^[0-9a-f-]{36}$/i.test(sessionId || '')) {
+      res.set('Cache-Control', 'no-store');
+      return res.status(400).json({ message: 'Invalid authentication session' });
+    }
+    const rotationId = req.get('X-Refresh-Attempt');
+    if (!/^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/i.test(rotationId || '')) {
+      res.set('Cache-Control', 'no-store');
+      return res.status(400).json({ message: 'Invalid refresh attempt' });
+    }
+    const rawRefreshToken = readRefreshCookie(req, sessionId);
+    const session = await refreshAuthenticatedSession(rawRefreshToken, sessionId, rotationId);
+    if (!session) {
+      res.set('Cache-Control', 'no-store');
+      return res.status(401).json({ message: 'Invalid authentication token' });
+    }
+    if (session.reuseDetected) {
+      clearRefreshCookie(res, sessionId);
+      res.set('Cache-Control', 'no-store');
+      return res.status(401).json({
+        error: { code: 'REFRESH_REUSE_DETECTED', message: 'This refresh credential has already been used.' },
+      });
+    }
+    if (session.stale) {
+      res.set('Cache-Control', 'no-store');
+      return res.status(409).json({
+        error: { code: 'STALE_REFRESH_TOKEN', message: 'This refresh credential has already been rotated.' },
+      });
+    }
+
+    res.cookie(AUTH_REFRESH_COOKIE_NAME, session.refreshToken, refreshCookieOptions(session.expiresAt, sessionId));
+    res.set('Cache-Control', 'no-store');
+    return res.status(200).json({ success: true, token: session.token });
   } catch (error) {
     return next(error);
   }
@@ -113,6 +214,15 @@ export const logout = async (req, res, next) => {
 
 export const me = async (req, res, next) => {
   try {
+    const refreshCredential = await ensureRefreshCredential(req.user.sid, req.user.sub);
+    if (refreshCredential) {
+      res.cookie(
+        AUTH_REFRESH_COOKIE_NAME,
+        refreshCredential.refreshToken,
+        refreshCookieOptions(refreshCredential.expiresAt, req.user.sid),
+      );
+    }
+    res.set('Cache-Control', 'no-store');
     const user = await getCurrentUser(req.user.sub);
     return res.status(200).json(toUserResponse(user));
   } catch (error) {
@@ -161,8 +271,17 @@ export const verifyEmailController = async (req, res, next) => {
   const startedAt = Date.now();
   try {
     const result = await verifyEmailWithCode(req.body);
+    if (result.refreshToken && result.refreshTokenExpiresAt) {
+      res.cookie(
+        AUTH_REFRESH_COOKIE_NAME,
+        result.refreshToken,
+        refreshCookieOptions(result.refreshTokenExpiresAt, result.refreshToken.split('.')[0]),
+      );
+      res.set('Cache-Control', 'no-store');
+    }
     await padAuthResponseTime(startedAt);
-    return res.status(200).json(result);
+    const { refreshToken, refreshTokenExpiresAt, ...publicResult } = result;
+    return res.status(200).json(publicResult);
   } catch (error) {
     await padAuthResponseTime(startedAt);
     return next(error);
@@ -184,7 +303,13 @@ export const googleVerifyEmailController = async (req, res, next) => {
 
     const verified = await verifyEmailWithCode({ email, code }, { createSession: false });
     const completion = await completeGoogleRegistration({ pendingId, continuationToken, email });
+    res.cookie(
+      AUTH_REFRESH_COOKIE_NAME,
+      completion.refreshToken,
+      refreshCookieOptions(completion.refreshTokenExpiresAt, completion.refreshToken.split('.')[0]),
+    );
     res.clearCookie(googleContinuationCookieName(pendingId), googleCookieOptions('/api/auth/google/complete'));
+    res.set('Cache-Control', 'no-store');
     await padAuthResponseTime(startedAt);
     return res.status(200).json({ ...verified, token: completion.token, user: completion.user });
   } catch (error) {
@@ -284,7 +409,13 @@ export const googleCompleteController = async (req, res, next) => {
       ...req.body,
       continuationToken: readCookie(req, googleContinuationCookieName(req.body.pendingId)),
     });
+    res.cookie(
+      AUTH_REFRESH_COOKIE_NAME,
+      result.refreshToken,
+      refreshCookieOptions(result.refreshTokenExpiresAt, result.refreshToken.split('.')[0]),
+    );
     res.clearCookie(googleContinuationCookieName(req.body.pendingId), googleCookieOptions('/api/auth/google/complete'));
+    res.set('Cache-Control', 'no-store');
     return res.status(200).json({
       success: true,
       token: result.token,

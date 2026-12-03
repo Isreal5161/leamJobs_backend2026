@@ -1,5 +1,5 @@
 import { Router } from 'express';
-import { acceptAdminInvitationController, acceptCurrentLegalDocuments, forgotPassword, googleCallbackController, googleCompleteController, googleRegistrationStatusController, googleStartController, googleVerifyEmailController, legalAcceptanceStatus, login, logout, me, register, resendEmailVerificationController, resetPasswordController, verifyEmailController } from '../controllers/auth.controller.js';
+import { acceptAdminInvitationController, acceptCurrentLegalDocuments, forgotPassword, googleCallbackController, googleCompleteController, googleRegistrationStatusController, googleStartController, googleVerifyEmailController, legalAcceptanceStatus, login, logout, me, refreshSession, register, resendEmailVerificationController, resetPasswordController, verifyEmailController, requireRefreshRequestOrigin } from '../controllers/auth.controller.js';
 import { authenticate } from '../middleware/auth.middleware.js';
 import { validateAdminInvitationAcceptance, validateGoogleComplete, validateGoogleStart, validateGoogleStatus, validateGoogleVerifyEmail, validateLegalAcceptance, validateLogin, validateRegistration, validateResendEmailVerification, validateVerifyEmail } from '../validators/auth.validation.js';
 import { validateForgotPassword, validateResetPassword } from '../validators/passwordReset.validation.js';
@@ -22,6 +22,7 @@ authRouter.post('/verify-email', authRateLimiters.verifyEmail, validateVerifyEma
 authRouter.post('/verify-email/resend', authRateLimiters.resendEmailVerification, validateResendEmailVerification, resendEmailVerificationController);
 authRouter.post('/login', authRateLimiters.login, validateLogin, login);
 authRouter.post('/logout', authenticate, logout);
+authRouter.post('/refresh/:sessionId', authRateLimiters.refresh, requireRefreshRequestOrigin, refreshSession);
 authRouter.post('/forgot-password', authRateLimiters.forgotPassword, validateForgotPassword, forgotPassword);
 authRouter.post('/reset-password', authRateLimiters.resetPassword, validateResetPassword, resetPasswordController);
 authRouter.get('/email-preferences', authenticate, getPreferences);

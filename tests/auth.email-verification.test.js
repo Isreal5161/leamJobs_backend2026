@@ -336,7 +336,14 @@ test('staff administrators use the existing login flow without a client-selected
   expect(result.user.role).toBe('ADMIN');
   expect(result.token).toBeTruthy();
   expect(mockPrisma.authSession.create).toHaveBeenCalledWith({
-    data: { id: expect.any(String), userId: staff.id, expiresAt: expect.any(Date) },
+    data: {
+      id: expect.any(String),
+      userId: staff.id,
+      expiresAt: expect.any(Date),
+      refreshTokenHash: expect.stringMatching(/^[a-f0-9]{64}$/),
+      refreshTokenExpiresAt: expect.any(Date),
+      refreshTokens: { create: { tokenHash: expect.stringMatching(/^[a-f0-9]{64}$/) } },
+    },
   });
   await expect(loginUser({
     email: staff.email,
@@ -420,9 +427,17 @@ test('a correct verification code verifies the user and activates the account', 
 
   expect(value.success).toBe(true);
   expect(value.token).toBeTruthy();
+  expect(value.refreshToken).toMatch(/^[0-9a-f-]{36}\.[A-Za-z0-9_-]{43}$/i);
   expect(value.user).toMatchObject({ role: 'SEEKER', isVerified: true, isActive: true });
   expect(mockPrisma.authSession.create).toHaveBeenCalledWith({
-    data: { id: expect.any(String), userId: 'user-3', expiresAt: expect.any(Date) },
+    data: {
+      id: expect.any(String),
+      userId: 'user-3',
+      expiresAt: expect.any(Date),
+      refreshTokenHash: expect.stringMatching(/^[a-f0-9]{64}$/),
+      refreshTokenExpiresAt: expect.any(Date),
+      refreshTokens: { create: { tokenHash: expect.stringMatching(/^[a-f0-9]{64}$/) } },
+    },
   });
   expect(mockPrisma.user.update).not.toHaveBeenCalled();
 });

@@ -22,13 +22,24 @@ const getIdentity = (req) => {
     return pendingId.trim();
   }
 
+  if (typeof req.params?.sessionId === 'string' && req.params.sessionId) {
+    return req.params.sessionId;
+  }
+
+  if (req.path.startsWith('/refresh/')) {
+    const cookie = req.headers.cookie?.split(';').map((value) => value.trim())
+      .find((value) => value.startsWith('leamjobs_refresh='));
+    if (cookie) return cookie.slice('leamjobs_refresh='.length).split('.')[0];
+  }
+
   return '';
 };
 
-const createLimiter = ({ max, keyGenerator }) => rateLimit({
+const createLimiter = ({ max, keyGenerator, skipSuccessfulRequests = false }) => rateLimit({
   windowMs: WINDOW_MS,
   max,
   keyGenerator,
+  skipSuccessfulRequests,
   standardHeaders: true,
   legacyHeaders: false,
   handler: (req, res) => {
@@ -37,6 +48,11 @@ const createLimiter = ({ max, keyGenerator }) => rateLimit({
       ? Math.max(1, Math.ceil((resetTime.getTime() - Date.now()) / 1000))
       : Math.ceil(WINDOW_MS / 1000);
 
+    console.warn('Authentication rate limit reached', {
+      requestId: req.id,
+      method: req.method,
+      path: req.originalUrl?.split('?')[0] ?? req.path,
+    });
     res.set('Retry-After', String(retryAfter));
     return res.status(429).json({
       success: false,
@@ -50,8 +66,11 @@ const createLimiter = ({ max, keyGenerator }) => rateLimit({
 
 const ipLimiter = (max) => createLimiter({ max });
 
-const accountAndIpLimiter = (max) => createLimiter({
+export const authBodyIpLimiter = ipLimiter(100);
+
+const accountAndIpLimiter = (max, options = {}) => createLimiter({
   max,
+  ...options,
   keyGenerator: (req) => {
     const identity = getIdentity(req);
     const identityHash = identity
@@ -61,16 +80,46 @@ const accountAndIpLimiter = (max) => createLimiter({
   },
 });
 
-const pair = (ipMax, accountAndIpMax) => [
-  ipLimiter(ipMax),
-  accountAndIpLimiter(accountAndIpMax),
+const pair = (ipMax, accountAndIpMax, options) => [
+  createLimiter({ max: ipMax, ...options }),
+  accountAndIpLimiter(accountAndIpMax, options),
 ];
 
-export const authBodyIpLimiter = ipLimiter(100);
+const makeJsonRateLimitHandler = (code, message) => (req, res) => {
+  const resetTime = req.rateLimit?.resetTime;
+  const retryAfter = resetTime instanceof Date
+    ? Math.max(1, Math.ceil((resetTime.getTime() - Date.now()) / 1000))
+    : Math.ceil(WINDOW_MS / 1000);
+  console.warn('Protected API rate limit reached', {
+    requestId: req.id,
+    method: req.method,
+    path: req.originalUrl?.split('?')[0] ?? req.path,
+  });
+  res.set('Retry-After', String(retryAfter));
+  return res.status(429).json({ success: false, error: { code, message } });
+};
+
+export const unauthenticatedProtectedApiLimiter = rateLimit({
+  windowMs: WINDOW_MS,
+  max: 100,
+  standardHeaders: true,
+  legacyHeaders: false,
+  keyGenerator: (req) => ipKeyGenerator(req.ip),
+  handler: makeJsonRateLimitHandler('RATE_LIMITED', 'Too many requests. Please try again later.'),
+});
+
+export const authenticatedApiLimiter = rateLimit({
+  windowMs: WINDOW_MS,
+  max: 100,
+  standardHeaders: true,
+  legacyHeaders: false,
+  keyGenerator: (req) => `user:${req.user.sub}`,
+  handler: makeJsonRateLimitHandler('RATE_LIMITED', 'Too many requests. Please try again later.'),
+});
 
 export const authRateLimiters = {
   register: pair(20, 5),
-  login: pair(30, 8),
+  login: pair(30, 8, { skipSuccessfulRequests: true }),
   forgotPassword: pair(20, 3),
   resetPassword: pair(30, 6),
   verifyEmail: pair(30, 8),
@@ -79,4 +128,5 @@ export const authRateLimiters = {
   googleStart: ipLimiter(30),
   googleCallback: ipLimiter(30),
   googleComplete: pair(20, 5),
+  refresh: pair(60, 12),
 };

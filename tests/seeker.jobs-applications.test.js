@@ -26,6 +26,7 @@ const mockPrisma = {
   financialLedgerEntry: { findFirst: jest.fn() },
   dispute: { findFirst: jest.fn() },
   financialAuditLog: { findFirst: jest.fn() },
+  providerWebhookEvent: { findFirst: jest.fn() },
   subscription: { findFirst: jest.fn() },
   job: { findFirst: jest.fn() },
   $queryRaw: jest.fn(),
@@ -112,6 +113,7 @@ beforeEach(() => {
   mockPrisma.financialLedgerEntry.findFirst.mockResolvedValue(null);
   mockPrisma.dispute.findFirst.mockResolvedValue(null);
   mockPrisma.financialAuditLog.findFirst.mockResolvedValue(null);
+  mockPrisma.providerWebhookEvent.findFirst.mockResolvedValue(null);
   mockPrisma.notification.create.mockImplementation(async ({ data }) => ({
     id: `notification-${mockPrisma.notification.create.mock.calls.length}`,
     ...data,

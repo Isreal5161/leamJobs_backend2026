@@ -30,6 +30,18 @@ test('password and admin login share account-and-IP limits with Retry-After', as
   });
 });
 
+test('general API rate limiting preserves the established plain-text 429 response', async () => {
+  const responses = [];
+  for (let attempt = 0; attempt < 101; attempt += 1) {
+    responses.push(await request(app).get('/health'));
+  }
+
+  expect(responses.slice(0, 100).every((response) => response.status === 200)).toBe(true);
+  expect(responses[100].status).toBe(429);
+  expect(responses[100].text).toBe('Too many requests from this IP, please try again later.');
+  expect(responses[100].headers['retry-after']).toBeTruthy();
+});
+
 test('registration IP limit applies even when the submitted email changes', async () => {
   const responses = [];
   for (let attempt = 0; attempt < 21; attempt += 1) {

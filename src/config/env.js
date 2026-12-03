@@ -49,7 +49,6 @@ export const env = {
 
   // JWT
   JWT_SECRET: process.env.JWT_SECRET,
-  JWT_EXPIRE: process.env.JWT_EXPIRE || '24h',
   JWT_ISSUER: process.env.JWT_ISSUER || 'leamjobs-development',
   JWT_AUDIENCE: process.env.JWT_AUDIENCE || 'leamjobs-api',
 

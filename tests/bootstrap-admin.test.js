@@ -235,7 +235,13 @@ describe('Admin bootstrap script', () => {
     const tokenPayload = jwt.decode(result.token);
     expect(tokenPayload).toMatchObject({ role: 'ADMIN', sub: 'admin-login-1', sid: expect.any(String) });
     expect(mockPrisma.authSession.create).toHaveBeenCalledWith(expect.objectContaining({
-      data: expect.objectContaining({ id: tokenPayload.sid, userId: 'admin-login-1', expiresAt: expect.any(Date) }),
+      data: expect.objectContaining({
+        id: tokenPayload.sid,
+        userId: 'admin-login-1',
+        expiresAt: expect.any(Date),
+        refreshTokenHash: expect.stringMatching(/^[a-f0-9]{64}$/),
+        refreshTokenExpiresAt: expect.any(Date),
+      }),
     }));
   }, 30_000);
 

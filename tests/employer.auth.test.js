@@ -15,12 +15,19 @@ const validPasswordHash = '$2b$12$sNpkk72oSrd6qBz8m8PQp.kR0/4D8N.gWbZ13kVnTSS7e1
 const mockPrisma = {
   authSession: {
     create: jest.fn().mockResolvedValue({}),
+    updateMany: jest.fn().mockResolvedValue({ count: 1 }),
     findFirst: jest.fn().mockImplementation(async ({ where }) => ({
+      id: where.id,
       userId: where.userId,
       expiresAt: new Date(Date.now() + 60_000),
       revokedAt: null,
+      refreshTokenHash: 'existing-refresh-token-hash',
+      refreshTokenExpiresAt: new Date(Date.now() + 60_000),
       user: { isActive: true, role: where.id },
     })),
+  },
+  authRefreshToken: {
+    create: jest.fn().mockResolvedValue({}),
   },
 
   user: {
@@ -71,6 +78,7 @@ const createToken = (role = 'SEEKER', subject = 'user-123') =>
 describe('Employer authentication and authorization', () => {
   beforeEach(() => {
     jest.clearAllMocks();
+    mockPrisma.user.findUnique.mockReset();
     mockPrisma.$transaction.mockImplementation(async (callback) => callback(mockPrisma));
   });
 
@@ -134,17 +142,33 @@ describe('Employer authentication and authorization', () => {
       isVerified: true,
       createdAt: new Date('2026-09-10T00:00:00.000Z'),
     };
-    mockPrisma.authSession.findFirst.mockResolvedValueOnce({
+    const sessionId = '00000000-0000-4000-8000-000000000001';
+    const legacySession = {
+      id: sessionId,
       userId: user.id,
       expiresAt: new Date(Date.now() + 60_000),
       revokedAt: null,
+      refreshTokenHash: null,
+      refreshTokenExpiresAt: null,
       user: { isActive: true, isVerified: true, role: 'SEEKER', adminAccount: null },
-    });
+    };
+    mockPrisma.authSession.findFirst
+      .mockResolvedValueOnce(legacySession)
+      .mockResolvedValueOnce(legacySession);
     mockPrisma.user.findUnique.mockResolvedValueOnce(user);
 
     const response = await request(app)
       .get('/api/auth/me')
-      .set('Authorization', `Bearer ${createToken('SEEKER', user.id)}`);
+      .set('Authorization', `Bearer ${jwt.sign({
+        sub: user.id,
+        role: 'SEEKER',
+        sid: sessionId,
+      }, process.env.JWT_SECRET, {
+        algorithm: 'HS256',
+        issuer: process.env.JWT_ISSUER,
+        audience: process.env.JWT_AUDIENCE,
+        expiresIn: '1h',
+      })}`);
 
     expect(response.status).toBe(200);
     expect(response.body).toMatchObject({
@@ -152,6 +176,11 @@ describe('Employer authentication and authorization', () => {
       role: 'SEEKER',
       isVerified: true,
     });
+    expect(response.headers['set-cookie'][0]).toContain(`/api/auth/refresh/${sessionId}`);
+    expect(mockPrisma.authSession.updateMany).toHaveBeenCalledWith(expect.objectContaining({
+      where: expect.objectContaining({ id: sessionId, refreshTokenHash: null }),
+    }));
+    expect(mockPrisma.authRefreshToken.create).toHaveBeenCalledTimes(1);
   });
 
   test.each(['SEEKER', 'EMPLOYER'])('%s unverified login returns a verification-required contract without a token or account details', async (role) => {

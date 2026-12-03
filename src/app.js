@@ -1,3 +1,4 @@
+import { randomUUID } from 'node:crypto';
 import express from 'express';
 import helmet from 'helmet';
 import cors from 'cors';
@@ -18,6 +19,11 @@ import { authBodyIpLimiter } from './middleware/authRateLimit.middleware.js';
 const app = express();
 
 app.set('trust proxy', env.TRUST_PROXY_HOPS);
+app.use((req, res, next) => {
+  req.id = randomUUID();
+  res.set('X-Request-Id', req.id);
+  next();
+});
 
 // Avoid imposing HTTPS on hosting subdomains that may not have valid certificates.
 app.use(helmet({
@@ -42,21 +48,37 @@ const corsOptions = {
     env.FRONTEND_URL_PROD,
     'https://leamjobs.com',
     'https://www.leamjobs.com',
-    ...(env.NODE_ENV === 'development' || env.NODE_ENV === 'test' ? ['http://localhost:5173'] : []),
+    ...(env.NODE_ENV === 'development' || env.NODE_ENV === 'test' ? ['http://localhost:5173', 'http://localhost:4173'] : []),
   ].filter(Boolean).map(normalizeOrigin),
   credentials: true,
   methods: ['GET', 'POST', 'PUT', 'DELETE', 'PATCH', 'OPTIONS'],
-  allowedHeaders: ['Content-Type', 'Authorization', 'Idempotency-Key'],
+  allowedHeaders: ['Content-Type', 'Authorization', 'Idempotency-Key', 'X-Refresh-Request', 'X-Refresh-Attempt'],
+  exposedHeaders: ['Retry-After', 'RateLimit-Reset', 'X-Request-Id'],
 };
 
 app.use(cors(corsOptions));
 
 // Apply request limits before parsing untrusted bodies.
+const ipRateLimitExemptPrefixes = ['/api/auth'];
 const limiter = rateLimit({
   windowMs: 15 * 60 * 1000,
   max: 100,
-  skip: (req) => req.path.startsWith('/api/auth/'),
-  message: 'Too many requests from this IP, please try again later.',
+  skip: (req) => ipRateLimitExemptPrefixes.some((prefix) => (
+    req.path === prefix || req.path.startsWith(`${prefix}/`)
+  )),
+  handler: (req, res) => {
+    const resetTime = req.rateLimit?.resetTime;
+    const retryAfter = resetTime instanceof Date
+      ? Math.max(1, Math.ceil((resetTime.getTime() - Date.now()) / 1000))
+      : 900;
+    console.warn('API rate limit reached', {
+      requestId: req.id,
+      method: req.method,
+      path: req.path,
+    });
+    res.set('Retry-After', String(retryAfter));
+    return res.status(429).send('Too many requests from this IP, please try again later.');
+  },
 });
 app.use(limiter);
 

@@ -10,10 +10,11 @@ process.env.JWT_AUDIENCE = 'test-audience';
 const mockPrisma = {
   authSession: {
     findFirst: jest.fn().mockImplementation(async ({ where }) => ({
+      id: where.id,
       userId: where.userId,
       expiresAt: new Date(Date.now() + 60_000),
       revokedAt: null,
-      user: { isActive: true, role: where.id },
+      user: { isActive: true, isVerified: true, role: where.id },
     })),
   },
 
@@ -101,7 +102,12 @@ const jobRecord = (overrides = {}) => ({
 
 beforeEach(() => {
   jest.clearAllMocks();
-  mockPrisma.user.findUnique.mockResolvedValue({ isActive: true, role: 'EMPLOYER' });
+  mockPrisma.user.findUnique.mockResolvedValue({
+    isActive: true,
+    role: 'EMPLOYER',
+    phone: '+2348000000000',
+    employerProfile: { companyName: 'Employer A' },
+  });
   mockPrisma.job.findMany.mockResolvedValue([]);
   mockPrisma.job.count.mockResolvedValue(0);
   mockPrisma.job.findFirst.mockResolvedValue(null);
