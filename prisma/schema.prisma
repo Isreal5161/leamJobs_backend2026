@@ -543,12 +543,14 @@ model SeekerProfile {
   profilePictureUrl String?
   profilePictureKey String?
   availability      SeekerAvailability @default(NOT_AVAILABLE)
+  availabilityIntroStartedAt DateTime?
   createdAt         DateTime           @default(now())
   updatedAt         DateTime           @updatedAt
 
   user User @relation(fields: [userId], references: [id], onDelete: Cascade)
 
   @@index([location])
+  @@index([availabilityIntroStartedAt, availability])
 }
 
 model EmployerProfile {

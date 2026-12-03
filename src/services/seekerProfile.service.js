@@ -1,7 +1,12 @@
 import { prisma } from '../config/database.js';
 import { randomUUID } from 'node:crypto';
 import { createObjectKey, deleteObject, readObject, uploadObject } from './storage/storage.service.js';
-import { hasEntitlement } from './subscriptionEntitlement.service.js';
+import { hasEntitlement, resolveEffectiveEntitlements } from './subscriptionEntitlement.service.js';
+import {
+  canUsePaidAvailability,
+  expireBasicAvailabilityForUser,
+  getAvailabilityIntroExpiry,
+} from './seekerAvailability.service.js';
 import { isAdvancedCvTemplate } from '../utils/cvTemplates.js';
 
 const profileSelect = {
@@ -27,6 +32,7 @@ const profileSelect = {
   profilePictureUrl: true,
   profilePictureKey: true,
   availability: true,
+  availabilityIntroStartedAt: true,
   createdAt: true,
   updatedAt: true,
 };
@@ -124,6 +130,7 @@ const calculateOnboardingComplete = (profile) => {
 };
 
 export const getSeekerProfileForUser = async (userId) => {
+  await expireBasicAvailabilityForUser(userId, prisma);
   const user = await prisma.user.findUnique({
     where: { id: userId },
     select: {
@@ -150,6 +157,8 @@ export const getSeekerProfileForUser = async (userId) => {
     location: profile.location,
     skills: profile.skills ?? [],
     availability: profile.availability ?? 'NOT_AVAILABLE',
+    availabilityIntroStartedAt: profile.availabilityIntroStartedAt ?? null,
+    availabilityIntroExpiresAt: getAvailabilityIntroExpiry(profile.availabilityIntroStartedAt),
     bio: profile.bio ?? null,
     education: profile.education ?? null,
     experience: profile.experience ?? null,
@@ -170,6 +179,8 @@ export const getSeekerProfileForUser = async (userId) => {
     location: null,
     skills: [],
     availability: 'NOT_AVAILABLE',
+    availabilityIntroStartedAt: null,
+    availabilityIntroExpiresAt: null,
     bio: null,
     education: null,
     experience: null,
@@ -196,7 +207,7 @@ export const getSeekerProfileForUser = async (userId) => {
   };
 };
 
-export const upsertSeekerProfileForUser = async (userId, payload) => {
+const upsertSeekerProfileWithClient = async (client, userId, payload, availabilityIntroStartedAt) => {
   const hasExplicitNameParts = payload.firstName !== undefined || payload.lastName !== undefined;
   const hasFullName = payload.fullName !== undefined;
   const hasPhone = payload.phone !== undefined;
@@ -217,7 +228,7 @@ export const upsertSeekerProfileForUser = async (userId, payload) => {
       userUpdate.phone = payload.phone?.trim() || null;
     }
 
-    await prisma.user.update({ where: { id: userId }, data: userUpdate });
+    await client.user.update({ where: { id: userId }, data: userUpdate });
   }
 
   const hasProfileDetails = ['country', 'state', 'city', 'professionalTitle', 'skills']
@@ -232,11 +243,12 @@ export const upsertSeekerProfileForUser = async (userId, payload) => {
   const location = hasProfileDetails ? formatLocation(normalizedPayload) : undefined;
   const availability = payload.availability;
 
-  const profile = await prisma.seekerProfile.upsert({
+  const profile = await client.seekerProfile.upsert({
     where: { userId },
     update: {
       ...normalizedPayload,
       ...(availability !== undefined ? { availability } : {}),
+      ...(availabilityIntroStartedAt !== undefined ? { availabilityIntroStartedAt } : {}),
       ...(hasProfileDetails ? { location } : {}),
       updatedAt: new Date(),
     },
@@ -244,6 +256,7 @@ export const upsertSeekerProfileForUser = async (userId, payload) => {
       userId,
       ...normalizedPayload,
       ...(availability !== undefined ? { availability } : {}),
+      ...(availabilityIntroStartedAt !== undefined ? { availabilityIntroStartedAt } : {}),
       ...(hasProfileDetails ? { location } : {}),
     },
     select: profileSelect,
@@ -258,6 +271,8 @@ export const upsertSeekerProfileForUser = async (userId, payload) => {
     location: profile.location,
     skills: profile.skills ?? [],
     availability: profile.availability ?? 'NOT_AVAILABLE',
+    availabilityIntroStartedAt: profile.availabilityIntroStartedAt ?? null,
+    availabilityIntroExpiresAt: getAvailabilityIntroExpiry(profile.availabilityIntroStartedAt),
     bio: profile.bio ?? null,
     education: profile.education ?? null,
     experience: profile.experience ?? null,
@@ -270,6 +285,63 @@ export const upsertSeekerProfileForUser = async (userId, payload) => {
     resumeUrl: profile.resumeUrl ?? null,
     profilePictureUrl: profile.profilePictureUrl ?? null,
   };
+};
+
+export const upsertSeekerProfileForUser = async (userId, payload) => {
+  if (payload.availability === undefined) {
+    return upsertSeekerProfileWithClient(prisma, userId, payload);
+  }
+
+  const outcome = await prisma.$transaction(async (transaction) => {
+    await transaction.$queryRaw`SELECT "id" FROM "User" WHERE "id" = ${userId} FOR UPDATE`;
+    const entitlementState = await resolveEffectiveEntitlements(userId, transaction);
+    const existingProfile = await transaction.seekerProfile.findUnique({
+      where: { userId },
+      select: { availability: true, availabilityIntroStartedAt: true },
+    });
+
+    let availabilityIntroStartedAt = existingProfile?.availabilityIntroStartedAt ?? undefined;
+    let deniedCode;
+    const now = new Date();
+    if (!canUsePaidAvailability(entitlementState.planKey) && payload.availability !== 'NOT_AVAILABLE') {
+      if (existingProfile?.availability && existingProfile.availability !== 'NOT_AVAILABLE' && !availabilityIntroStartedAt) {
+        await transaction.seekerProfile.updateMany({
+          where: { userId, availability: { in: ['AVAILABLE_NOW', 'AVAILABLE_SOON'] } },
+          data: { availability: 'NOT_AVAILABLE' },
+        });
+        deniedCode = 'BASIC_AVAILABILITY_REACTIVATION_REQUIRED';
+      } else if (availabilityIntroStartedAt && now >= getAvailabilityIntroExpiry(availabilityIntroStartedAt)) {
+        await transaction.seekerProfile.updateMany({
+          where: { userId, availability: { in: ['AVAILABLE_NOW', 'AVAILABLE_SOON'] } },
+          data: { availability: 'NOT_AVAILABLE' },
+        });
+        deniedCode = 'BASIC_AVAILABILITY_ALLOWANCE_EXPIRED';
+      } else if (!availabilityIntroStartedAt) {
+        availabilityIntroStartedAt = now;
+      }
+    }
+
+    if (deniedCode) return { deniedCode };
+    const profile = await upsertSeekerProfileWithClient(
+      transaction,
+      userId,
+      payload,
+      availabilityIntroStartedAt,
+    );
+    return { profile };
+  });
+
+  if (outcome.deniedCode) {
+    const error = new Error(outcome.deniedCode === 'BASIC_AVAILABILITY_ALLOWANCE_EXPIRED'
+      ? 'Your one-time 10-day Basic availability allowance has ended. Upgrade to Professional or Premium to use availability again.'
+      : 'Your paid availability access has ended. Set your availability to Not Currently Available, then activate it again to begin your one-time 10-day Basic allowance.');
+    error.status = 403;
+    error.publicCode = outcome.deniedCode;
+    error.publicMessage = error.message;
+    throw error;
+  }
+
+  return outcome.profile;
 };
 
 export const updateSeekerCVForUser = async (userId, payload) => {

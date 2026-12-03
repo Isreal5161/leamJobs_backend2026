@@ -7,6 +7,7 @@ const mockScheduleHandles = [];
 const mockDisconnectDatabase = jest.fn().mockResolvedValue(undefined);
 const mockProcessJobAlerts = jest.fn();
 const mockProcessPendingRecovery = jest.fn();
+const mockExpireBasicAvailabilityAllowances = jest.fn();
 const mockCloseEmailTransport = jest.fn();
 const mockWaitForActiveEmailDispatches = jest.fn().mockResolvedValue([]);
 const mockServerClose = jest.fn();
@@ -39,6 +40,9 @@ jest.unstable_mockModule('../src/services/jobAlerts.service.js', () => ({
 jest.unstable_mockModule('../src/services/contractPayment.service.js', () => ({
   processPendingContractWebhookEvents: mockProcessPendingRecovery,
 }));
+jest.unstable_mockModule('../src/services/seekerAvailability.service.js', () => ({
+  expireBasicAvailabilityAllowances: mockExpireBasicAvailabilityAllowances,
+}));
 jest.unstable_mockModule('../src/services/email.service.js', () => ({
   closeEmailTransport: mockCloseEmailTransport,
   waitForActiveEmailDispatches: mockWaitForActiveEmailDispatches,
@@ -49,6 +53,7 @@ test('shutdown stops cron and waits for active scheduled work before disconnecti
   let finishRecovery;
   mockProcessJobAlerts.mockReturnValue(new Promise((resolve) => { finishJobAlerts = resolve; }));
   mockProcessPendingRecovery.mockReturnValue(new Promise((resolve) => { finishRecovery = resolve; }));
+  mockExpireBasicAvailabilityAllowances.mockResolvedValue(0);
   mockServerClose.mockImplementation((callback) => { mockHandlers.serverClose = callback(); });
   const onSpy = jest.spyOn(process, 'on').mockImplementation((event, handler) => {
     mockHandlers[event] = handler;
@@ -62,8 +67,9 @@ test('shutdown stops cron and waits for active scheduled work before disconnecti
 
     mockScheduleCallbacks[0]();
     mockScheduleCallbacks[1]();
+    mockScheduleCallbacks[2]();
     mockHandlers.SIGTERM();
-    expect(mockScheduleHandles.map(({ stop }) => stop)).toHaveLength(2);
+    expect(mockScheduleHandles.map(({ stop }) => stop)).toHaveLength(3);
     expect(mockScheduleHandles.every(({ stop }) => stop.mock.calls.length === 1)).toBe(true);
     expect(mockDisconnectDatabase).not.toHaveBeenCalled();
 

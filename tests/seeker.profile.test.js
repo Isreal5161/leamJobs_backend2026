@@ -8,6 +8,8 @@ process.env.JWT_ISSUER = 'test-issuer';
 process.env.JWT_AUDIENCE = 'test-audience';
 
 const mockPrisma = {
+  $queryRaw: jest.fn(),
+  $transaction: jest.fn(),
   authSession: {
     findFirst: jest.fn().mockImplementation(async ({ where }) => ({
       userId: where.userId,
@@ -18,8 +20,10 @@ const mockPrisma = {
   },
 
   user: { findUnique: jest.fn(), update: jest.fn() },
-  seekerProfile: { upsert: jest.fn() },
+  seekerProfile: { upsert: jest.fn(), findUnique: jest.fn(), updateMany: jest.fn() },
   subscription: { findFirst: jest.fn() },
+  userSubscriptionTrial: { findFirst: jest.fn() },
+  subscriptionPlan: { findUnique: jest.fn() },
 };
 
 jest.unstable_mockModule('../src/config/database.js', () => ({
@@ -65,8 +69,14 @@ const createUserRecord = (overrides = {}) => ({
 
 beforeEach(() => {
   jest.clearAllMocks();
+  mockPrisma.$transaction.mockImplementation(async (callback) => callback(mockPrisma));
+  mockPrisma.$queryRaw.mockResolvedValue([{ id: seekerId }]);
   mockPrisma.user.findUnique.mockResolvedValue({ isActive: true, role: 'SEEKER' });
   mockPrisma.subscription.findFirst.mockResolvedValue(null);
+  mockPrisma.userSubscriptionTrial.findFirst.mockResolvedValue(null);
+  mockPrisma.subscriptionPlan.findUnique.mockResolvedValue(null);
+  mockPrisma.seekerProfile.findUnique.mockResolvedValue({ availability: 'NOT_AVAILABLE', availabilityIntroStartedAt: null });
+  mockPrisma.seekerProfile.updateMany.mockResolvedValue({ count: 0 });
 });
 
 describe('seeker profile onboarding endpoints', () => {
@@ -306,6 +316,98 @@ describe('seeker profile onboarding endpoints', () => {
     expect(mockPrisma.seekerProfile.upsert).not.toHaveBeenCalled();
   });
 
+  test('basic seeker starts the one-time availability allowance on first activation', async () => {
+    mockPrisma.seekerProfile.findUnique.mockResolvedValue({
+      availability: 'NOT_AVAILABLE',
+      availabilityIntroStartedAt: null,
+    });
+    mockPrisma.seekerProfile.upsert.mockResolvedValue({
+      id: 'profile-1',
+      availability: 'AVAILABLE_NOW',
+      availabilityIntroStartedAt: new Date(),
+    });
+
+    const response = await request(app)
+      .patch('/api/seeker/profile')
+      .set('Authorization', `Bearer ${createToken('SEEKER')}`)
+      .send({ availability: 'AVAILABLE_NOW' });
+
+    expect(response.status).toBe(200);
+    expect(mockPrisma.seekerProfile.upsert).toHaveBeenCalledWith(expect.objectContaining({
+      update: expect.objectContaining({
+        availabilityIntroStartedAt: expect.any(Date),
+      }),
+    }));
+  });
+
+  test('basic seeker does not reset the availability allowance timestamp on later toggles', async () => {
+    const startedAt = new Date(Date.now() - 60_000);
+    mockPrisma.seekerProfile.findUnique.mockResolvedValue({
+      availability: 'AVAILABLE_SOON',
+      availabilityIntroStartedAt: startedAt,
+    });
+    mockPrisma.seekerProfile.upsert.mockResolvedValue({
+      id: 'profile-1',
+      availability: 'AVAILABLE_NOW',
+      availabilityIntroStartedAt: startedAt,
+    });
+
+    const response = await request(app)
+      .patch('/api/seeker/profile')
+      .set('Authorization', `Bearer ${createToken('SEEKER')}`)
+      .send({ availability: 'AVAILABLE_NOW' });
+
+    expect(response.status).toBe(200);
+    expect(mockPrisma.seekerProfile.upsert.mock.calls.at(-1)[0].update.availabilityIntroStartedAt).toEqual(startedAt);
+  });
+
+  test('expired basic availability cannot be reactivated', async () => {
+    const startedAt = new Date(Date.now() - (11 * 24 * 60 * 60 * 1000));
+    mockPrisma.seekerProfile.findUnique.mockResolvedValue({
+      availability: 'NOT_AVAILABLE',
+      availabilityIntroStartedAt: startedAt,
+    });
+
+    const response = await request(app)
+      .patch('/api/seeker/profile')
+      .set('Authorization', `Bearer ${createToken('SEEKER')}`)
+      .send({ availability: 'AVAILABLE_NOW' });
+
+    expect(response.status).toBe(403);
+    expect(response.body.error.code).toBe('BASIC_AVAILABILITY_ALLOWANCE_EXPIRED');
+    expect(mockPrisma.seekerProfile.upsert).not.toHaveBeenCalled();
+  });
+
+  test('paid availability access does not consume or start the basic allowance', async () => {
+    mockPrisma.subscription.findFirst.mockResolvedValue({
+      id: 'subscription-1',
+      status: 'ACTIVE',
+      plan: {
+        key: 'PROFESSIONAL',
+        entitlements: [],
+        aiAllowance: 20,
+        aiUnlimited: false,
+      },
+    });
+    mockPrisma.seekerProfile.findUnique.mockResolvedValue({
+      availability: 'NOT_AVAILABLE',
+      availabilityIntroStartedAt: null,
+    });
+    mockPrisma.seekerProfile.upsert.mockResolvedValue({
+      id: 'profile-1',
+      availability: 'AVAILABLE_NOW',
+      availabilityIntroStartedAt: null,
+    });
+
+    const response = await request(app)
+      .patch('/api/seeker/profile')
+      .set('Authorization', `Bearer ${createToken('SEEKER')}`)
+      .send({ availability: 'AVAILABLE_NOW' });
+
+    expect(response.status).toBe(200);
+    expect(mockPrisma.seekerProfile.upsert.mock.calls.at(-1)[0].update).not.toHaveProperty('availabilityIntroStartedAt');
+  });
+
   test('employers cannot modify seeker availability', async () => {
     mockPrisma.user.findUnique.mockResolvedValue({ isActive: true, role: 'EMPLOYER' });
     const response = await request(app)
@@ -383,6 +485,8 @@ describe('seeker profile onboarding endpoints', () => {
     expect(response.body.data.profile).toEqual({
       id: null,
       availability: 'NOT_AVAILABLE',
+      availabilityIntroStartedAt: null,
+      availabilityIntroExpiresAt: null,
       country: null,
       state: null,
       city: null,
