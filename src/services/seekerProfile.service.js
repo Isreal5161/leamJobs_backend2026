@@ -199,21 +199,25 @@ export const getSeekerProfileForUser = async (userId) => {
 export const upsertSeekerProfileForUser = async (userId, payload) => {
   const hasExplicitNameParts = payload.firstName !== undefined || payload.lastName !== undefined;
   const hasFullName = payload.fullName !== undefined;
+  const hasPhone = payload.phone !== undefined;
 
-  if (hasFullName || hasExplicitNameParts) {
-    const fullNameInput = hasFullName
-      ? payload.fullName
-      : `${payload.firstName ?? ''} ${payload.lastName ?? ''}`.trim();
+  if (hasFullName || hasExplicitNameParts || hasPhone) {
+    const userUpdate = {};
+    if (hasFullName || hasExplicitNameParts) {
+      const fullNameInput = hasFullName
+        ? payload.fullName
+        : `${payload.firstName ?? ''} ${payload.lastName ?? ''}`.trim();
 
-    const { firstName, lastName } = splitFullName(fullNameInput);
+      const { firstName, lastName } = splitFullName(fullNameInput);
+      userUpdate.firstName = payload.firstName !== undefined ? payload.firstName.trim() || null : firstName || undefined;
+      userUpdate.lastName = payload.lastName !== undefined ? payload.lastName.trim() || null : lastName || undefined;
+    }
 
-    await prisma.user.update({
-      where: { id: userId },
-      data: {
-        firstName: payload.firstName !== undefined ? payload.firstName.trim() || null : firstName || undefined,
-        lastName: payload.lastName !== undefined ? payload.lastName.trim() || null : lastName || undefined,
-      },
-    });
+    if (hasPhone) {
+      userUpdate.phone = payload.phone?.trim() || null;
+    }
+
+    await prisma.user.update({ where: { id: userId }, data: userUpdate });
   }
 
   const hasProfileDetails = ['country', 'state', 'city', 'professionalTitle', 'skills']

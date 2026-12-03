@@ -156,6 +156,84 @@ describe('seeker profile onboarding endpoints', () => {
     }));
   });
 
+  test('PATCH /api/seeker/profile lets a Google-authenticated seeker add a missing phone number', async () => {
+    mockPrisma.user.findUnique.mockResolvedValue(createUserRecord({ phone: null }));
+    mockPrisma.user.update.mockResolvedValue({ id: seekerId, phone: '+234 800 123 4567' });
+    mockPrisma.seekerProfile.upsert.mockResolvedValue({ id: 'profile-1', userId: seekerId });
+
+    const profileResponse = await request(app)
+      .get('/api/seeker/profile')
+      .set('Authorization', `Bearer ${createToken('SEEKER')}`);
+    const response = await request(app)
+      .patch('/api/seeker/profile')
+      .set('Authorization', `Bearer ${createToken('SEEKER')}`)
+      .send({ phone: '+234 800 123 4567' });
+
+    expect(profileResponse.status).toBe(200);
+    expect(profileResponse.body.data.user.phone).toBeNull();
+    expect(response.status).toBe(200);
+    expect(mockPrisma.user.update).toHaveBeenCalledWith({
+      where: { id: seekerId },
+      data: { phone: '+234 800 123 4567' },
+    });
+  });
+
+  test('PATCH /api/seeker/profile lets a seeker update an existing phone number', async () => {
+    mockPrisma.user.findUnique.mockResolvedValue(createUserRecord({ phone: '+2348000000000' }));
+    mockPrisma.user.update.mockResolvedValue({ id: seekerId, phone: '+2348012345678' });
+    mockPrisma.seekerProfile.upsert.mockResolvedValue({ id: 'profile-1', userId: seekerId });
+
+    const response = await request(app)
+      .patch('/api/seeker/profile')
+      .set('Authorization', `Bearer ${createToken('SEEKER')}`)
+      .send({ phone: '+2348012345678' });
+
+    expect(response.status).toBe(200);
+    expect(mockPrisma.user.update).toHaveBeenCalledWith({
+      where: { id: seekerId },
+      data: { phone: '+2348012345678' },
+    });
+  });
+
+  test('PATCH /api/seeker/profile clears an empty phone number to null', async () => {
+    mockPrisma.user.update.mockResolvedValue({ id: seekerId, phone: null });
+    mockPrisma.seekerProfile.upsert.mockResolvedValue({ id: 'profile-1', userId: seekerId });
+
+    const response = await request(app)
+      .patch('/api/seeker/profile')
+      .set('Authorization', `Bearer ${createToken('SEEKER')}`)
+      .send({ phone: '   ' });
+
+    expect(response.status).toBe(200);
+    expect(mockPrisma.user.update).toHaveBeenCalledWith({
+      where: { id: seekerId },
+      data: { phone: null },
+    });
+  });
+
+  test('PATCH /api/seeker/profile rejects phone numbers longer than 40 characters', async () => {
+    const response = await request(app)
+      .patch('/api/seeker/profile')
+      .set('Authorization', `Bearer ${createToken('SEEKER')}`)
+      .send({ phone: '1'.repeat(41) });
+
+    expect(response.status).toBe(400);
+    expect(response.body.errors).toEqual(expect.arrayContaining([
+      expect.objectContaining({ field: 'phone' }),
+    ]));
+    expect(mockPrisma.user.update).not.toHaveBeenCalled();
+  });
+
+  test('PATCH /api/seeker/profile cannot target another seeker phone number', async () => {
+    const response = await request(app)
+      .patch('/api/seeker/profile')
+      .set('Authorization', `Bearer ${createToken('SEEKER')}`)
+      .send({ phone: '+2348012345678', userId: otherSeekerId });
+
+    expect(response.status).toBe(400);
+    expect(mockPrisma.user.update).not.toHaveBeenCalled();
+  });
+
   test('PATCH /api/seeker/profile rejects unknown client-controlled fields', async () => {
     const response = await request(app)
       .patch('/api/seeker/profile')

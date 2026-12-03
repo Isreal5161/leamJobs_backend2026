@@ -27,11 +27,17 @@ const projectItemSchema = z.object({
   return technologies.length === new Set(technologies).size;
 }, 'Duplicate technologies are not allowed');
 
+const phoneSchema = z.preprocess(
+  (value) => typeof value === 'string' && value.trim() === '' ? null : value,
+  z.string().trim().max(40, 'Phone number must be 40 characters or fewer').nullable().optional(),
+);
+
 const seekerProfileUpdateSchema = z.object({
   availability: z.enum(['AVAILABLE_NOW', 'AVAILABLE_SOON', 'NOT_AVAILABLE']).optional(),
   fullName: z.string().trim().min(1, 'Full name is required').max(200, 'Full name is too long').optional(),
   firstName: z.string().trim().min(1, 'First name is required').max(100, 'First name is too long').optional(),
   lastName: z.string().trim().min(1, 'Last name is required').max(100, 'Last name is too long').optional(),
+  phone: phoneSchema,
   country: z.string().trim().min(1, 'Country is required').optional(),
   state: z.string().trim().min(1, 'State is required').optional(),
   city: z.string().trim().min(1, 'City is required').optional(),
