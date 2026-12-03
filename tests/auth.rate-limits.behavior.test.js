@@ -1,6 +1,32 @@
+import { jest } from '@jest/globals';
 import express from 'express';
 import request from 'supertest';
 import { authRateLimiters, authenticatedApiLimiter } from '../src/middleware/authRateLimit.middleware.js';
+
+const invokeAuthenticatedLimiter = (limiter, userId, ip = '192.0.2.20') => new Promise((resolve, reject) => {
+  const response = {
+    headersSent: false,
+    writableEnded: false,
+    statusCode: 200,
+    headers: {},
+    set(name, value) { this.headers[name.toLowerCase()] = String(value); return this; },
+    setHeader(name, value) { this.headers[name.toLowerCase()] = String(value); return this; },
+    getHeader(name) { return this.headers[name.toLowerCase()]; },
+    status(code) { this.statusCode = code; return this; },
+    json(body) { this.body = body; this.writableEnded = true; resolve(this); return this; },
+    send(body) { this.body = body; this.writableEnded = true; resolve(this); return this; },
+  };
+  const req = {
+    ip,
+    user: { sub: userId },
+    headers: {},
+    method: 'GET',
+    originalUrl: '/protected',
+    path: '/protected',
+    app: { get: () => 0 },
+  };
+  limiter(req, response, () => resolve(response), reject);
+});
 
 test('repeated successful logins do not consume failed-login rate-limit buckets', async () => {
   const app = express();
@@ -23,21 +49,25 @@ test('repeated successful logins do not consume failed-login rate-limit buckets'
   expect(blocked.headers['retry-after']).toBeTruthy();
 });
 
-test('authenticated API limits are per user rather than shared by source IP', async () => {
-  const app = express();
-  app.get('/protected/:userId', (req, _res, next) => {
-    req.user = { sub: req.params.userId };
-    next();
-  }, authenticatedApiLimiter, (_req, res) => res.sendStatus(200));
+test('authenticated API allows 500 requests per user, rejects 501, and resets after 15 minutes', async () => {
+  let now = Date.now();
+  const nowSpy = jest.spyOn(Date, 'now').mockImplementation(() => now);
+  try {
+    for (let attempt = 0; attempt < 500; attempt += 1) {
+      expect((await invokeAuthenticatedLimiter(authenticatedApiLimiter, 'account-a')).statusCode).toBe(200);
+    }
 
-  for (let attempt = 0; attempt < 100; attempt += 1) {
-    expect((await request(app).get('/protected/account-a')).status).toBe(200);
+    const blockedAccountA = await invokeAuthenticatedLimiter(authenticatedApiLimiter, 'account-a');
+    const accountB = await invokeAuthenticatedLimiter(authenticatedApiLimiter, 'account-b');
+
+    expect(blockedAccountA.statusCode).toBe(429);
+    expect(Number(blockedAccountA.headers['retry-after'])).toBeGreaterThan(0);
+    expect(accountB.statusCode).toBe(200);
+    expect((await invokeAuthenticatedLimiter(authenticatedApiLimiter, 'account-a', '192.0.2.21')).statusCode).toBe(429);
+
+    now += 15 * 60 * 1000;
+    expect((await invokeAuthenticatedLimiter(authenticatedApiLimiter, 'account-a')).statusCode).toBe(200);
+  } finally {
+    nowSpy.mockRestore();
   }
-
-  const blockedAccountA = await request(app).get('/protected/account-a');
-  const accountB = await request(app).get('/protected/account-b');
-
-  expect(blockedAccountA.status).toBe(429);
-  expect(blockedAccountA.headers['retry-after']).toBeTruthy();
-  expect(accountB.status).toBe(200);
 });

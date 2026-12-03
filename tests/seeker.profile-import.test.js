@@ -96,6 +96,24 @@ beforeEach(async () => {
 });
 
 describe('seeker resume import endpoint', () => {
+  test('resume import remains limited to five requests per seeker per 15-minute window', async () => {
+    mockPrisma.seekerProfile.findUnique.mockResolvedValue({ resumeObjectKey: null });
+    const authorization = `Bearer ${createToken('SEEKER', seekerId)}`;
+
+    for (let attempt = 0; attempt < 5; attempt += 1) {
+      const response = await request(app)
+        .post('/api/seeker/profile/resume/import')
+        .set('Authorization', authorization);
+      expect(response.status).toBe(404);
+    }
+
+    const limited = await request(app)
+      .post('/api/seeker/profile/resume/import')
+      .set('Authorization', authorization);
+    expect(limited.status).toBe(429);
+    expect(limited.body.error.code).toBe('RESUME_IMPORT_RATE_LIMITED');
+  });
+
   test('requires authentication and seeker role', async () => {
     const unauthenticated = await request(app).post('/api/seeker/profile/resume/import');
     expect(unauthenticated.status).toBe(401);

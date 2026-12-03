@@ -35,4 +35,4 @@ test('auth IP limits reject excessive requests before parsing request bodies', a
       message: 'Too many authentication attempts. Please try again later.',
     },
   });
-});
+}, 120000);

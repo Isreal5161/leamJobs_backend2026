@@ -110,7 +110,7 @@ export const unauthenticatedProtectedApiLimiter = rateLimit({
 
 export const authenticatedApiLimiter = rateLimit({
   windowMs: WINDOW_MS,
-  max: 100,
+  max: 500,
   standardHeaders: true,
   legacyHeaders: false,
   keyGenerator: (req) => `user:${req.user.sub}`,

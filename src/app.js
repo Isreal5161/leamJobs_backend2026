@@ -60,9 +60,9 @@ app.use(cors(corsOptions));
 
 // Apply request limits before parsing untrusted bodies.
 const ipRateLimitExemptPrefixes = ['/api/auth'];
-const limiter = rateLimit({
+export const generalApiLimiter = rateLimit({
   windowMs: 15 * 60 * 1000,
-  max: 100,
+  max: 500,
   skip: (req) => ipRateLimitExemptPrefixes.some((prefix) => (
     req.path === prefix || req.path.startsWith(`${prefix}/`)
   )),
@@ -80,7 +80,7 @@ const limiter = rateLimit({
     return res.status(429).send('Too many requests from this IP, please try again later.');
   },
 });
-app.use(limiter);
+app.use(generalApiLimiter);
 
 app.post('/api/payments/paystack/webhook', express.raw({ type: 'application/json', limit: '1mb' }), paystackWithdrawalWebhook);
 app.post('/api/payments/paystack/withdrawal-webhook', express.raw({ type: 'application/json', limit: '1mb' }), paystackWithdrawalWebhook);

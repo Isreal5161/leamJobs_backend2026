@@ -1,3 +1,4 @@
+import { jest } from '@jest/globals';
 import request from 'supertest';
 
 process.env.NODE_ENV = 'test';
@@ -8,9 +9,32 @@ process.env.DATABASE_URL = 'postgresql://test:test@127.0.0.1:5432/leamjobs_test'
 process.env.TERMS_DOCUMENT_VERSION = '1.0';
 process.env.PRIVACY_DOCUMENT_VERSION = '1.0';
 
-const { default: app } = await import('../src/app.js');
+const { default: app, generalApiLimiter } = await import('../src/app.js');
 
 const post = (path, body) => request(app).post(`/api/auth${path}`).send(body);
+const invokeLimiter = (limiter, ip = '192.0.2.10') => new Promise((resolve, reject) => {
+  const response = {
+    headersSent: false,
+    writableEnded: false,
+    statusCode: 200,
+    headers: {},
+    set(name, value) { this.headers[name.toLowerCase()] = String(value); return this; },
+    setHeader(name, value) { this.headers[name.toLowerCase()] = String(value); return this; },
+    getHeader(name) { return this.headers[name.toLowerCase()]; },
+    status(code) { this.statusCode = code; return this; },
+    json(body) { this.body = body; this.writableEnded = true; resolve(this); return this; },
+    send(body) { this.body = body; this.writableEnded = true; resolve(this); return this; },
+  };
+  const req = {
+    ip,
+    headers: {},
+    method: 'GET',
+    originalUrl: '/health',
+    path: '/health',
+    app: { get: () => 0 },
+  };
+  limiter(req, response, () => resolve(response), reject);
+});
 
 test('password and admin login share account-and-IP limits with Retry-After', async () => {
   const responses = [];
@@ -30,16 +54,25 @@ test('password and admin login share account-and-IP limits with Retry-After', as
   });
 });
 
-test('general API rate limiting preserves the established plain-text 429 response', async () => {
-  const responses = [];
-  for (let attempt = 0; attempt < 101; attempt += 1) {
-    responses.push(await request(app).get('/health'));
-  }
+test('general IP limit allows 500 requests, rejects 501, and resets after 15 minutes', async () => {
+  let now = Date.now();
+  const nowSpy = jest.spyOn(Date, 'now').mockImplementation(() => now);
+  try {
+    for (let attempt = 0; attempt < 500; attempt += 1) {
+      expect((await invokeLimiter(generalApiLimiter)).statusCode).toBe(200);
+    }
 
-  expect(responses.slice(0, 100).every((response) => response.status === 200)).toBe(true);
-  expect(responses[100].status).toBe(429);
-  expect(responses[100].text).toBe('Too many requests from this IP, please try again later.');
-  expect(responses[100].headers['retry-after']).toBeTruthy();
+    const limited = await invokeLimiter(generalApiLimiter);
+    expect(limited.statusCode).toBe(429);
+    expect(limited.body).toBe('Too many requests from this IP, please try again later.');
+    expect(Number(limited.headers['retry-after'])).toBeGreaterThan(0);
+    expect((await invokeLimiter(generalApiLimiter, '192.0.2.11')).statusCode).toBe(200);
+
+    now += 15 * 60 * 1000;
+    expect((await invokeLimiter(generalApiLimiter)).statusCode).toBe(200);
+  } finally {
+    nowSpy.mockRestore();
+  }
 });
 
 test('registration IP limit applies even when the submitted email changes', async () => {
