@@ -21,7 +21,14 @@ export const contractSelect = {
   ledgerEntries: { select: { id: true } },
   job: { select: { id: true, employerId: true, title: true, description: true, jobType: true, engagementType: true } },
   application: { select: { id: true, jobId: true, seekerId: true, status: true, createdAt: true } },
-  employer: { select: { id: true, firstName: true, lastName: true } },
+  employer: {
+    select: {
+      id: true,
+      firstName: true,
+      lastName: true,
+      employerProfile: { select: { companyName: true } },
+    },
+  },
   seeker: {
     select: {
       id: true,
@@ -577,7 +584,11 @@ export const mapContract = (
   employerArchivedAt: contract.employerArchivedAt ?? null,
   job: contract.job,
   application: contract.application ?? null,
-  employer: contract.employer,
+  employer: contract.employer ? {
+    id: contract.employer.id,
+    firstName: contract.employer.firstName,
+    lastName: contract.employer.lastName,
+  } : null,
   seeker: contract.seeker ? {
     id: contract.seeker.id,
     firstName: contract.seeker.firstName,
@@ -673,6 +684,7 @@ const adminActionAvailability = async (client, contract, adminEmployerId) => {
   const archiveAvailable = await isEligibleForAdminArchive(client, contract, cancellationHistoryClear);
 
   return {
+    isAdminOwnedContract,
     cancellationHistoryClear: cancellationHistoryClear
       && !contract.employerArchivedAt
       && contract.status !== 'DISPUTED'
@@ -690,6 +702,11 @@ const mapAdminContract = (contract, actions) => {
 
   return {
     ...mapped,
+    isAdminOwned: actions.isAdminOwnedContract,
+    employer: mapped.employer ? {
+      ...mapped.employer,
+      companyName: contract.employer?.employerProfile?.companyName ?? null,
+    } : null,
     availableActions: {
       ...mapped.availableActions,
       cancel: mapped.availableActions.cancel && actions.cancellationHistoryClear,
@@ -771,7 +788,9 @@ export const listAdminContracts = async ({
         id: mapped.employer.id,
         firstName: mapped.employer.firstName,
         lastName: mapped.employer.lastName,
+        companyName: mapped.employer.companyName,
       } : null,
+      isAdminOwned: mapped.isAdminOwned,
       seeker: mapped.seeker ? {
         id: mapped.seeker.id,
         firstName: mapped.seeker.firstName,
