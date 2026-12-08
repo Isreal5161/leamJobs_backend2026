@@ -161,6 +161,24 @@ const setupFlutterwaveRecovery = ({ transfer, attemptReference = null } = {}) =>
   return { tx, withdrawal, attempt };
 };
 
+const executeFlutterwaveRequestFailure = async (error) => {
+  setupTransaction({
+    withdrawal: {
+      ...baseWithdrawal,
+      provider: null,
+      payoutAccount: { ...baseWithdrawal.payoutAccount, provider: 'FLUTTERWAVE' },
+    },
+  });
+  flutterwave.createFlutterwaveTransfer.mockRejectedValue(error);
+  const errorLog = jest.spyOn(console, 'error').mockImplementation(() => {});
+  try {
+    const result = await executeWithdrawal(withdrawalId);
+    return { result, calls: [...errorLog.mock.calls] };
+  } finally {
+    errorLog.mockRestore();
+  }
+};
+
 const usUsdWithdrawal = (overrides = {}) => ({
   ...baseWithdrawal,
   amount: new Prisma.Decimal('1000.00'),
@@ -657,6 +675,68 @@ test('execution accepts an already associated matching transfer ID', async () =>
 
   await expect(executeWithdrawal(withdrawalId)).resolves.toMatchObject({ status: 'SUCCESSFUL' });
   expect(mockPrisma.payoutAttempt.updateMany).toHaveBeenCalledTimes(1);
+});
+
+test('logs safe diagnostic metadata for a definitive Flutterwave rejection', async () => {
+  const { result, calls } = await executeFlutterwaveRequestFailure(Object.assign(new Error('rejected'), {
+    name: 'FlutterwaveRequestError',
+    status: 422,
+    outcomeUnknown: false,
+    originalHttpStatus: 422,
+    providerStatus: 'error',
+    providerCode: 'INVALID_ACCOUNT',
+  }));
+
+  expect(result).toMatchObject({ status: 'FAILED' });
+  expect(calls).toContainEqual([
+    'flutterwave_withdrawal_request_failed',
+    {
+      withdrawalId,
+      provider: 'FLUTTERWAVE',
+      originalHttpStatus: 422,
+      providerStatus: 'error',
+      providerCode: 'INVALID_ACCOUNT',
+      normalizedStatus: 422,
+      outcomeUnknown: false,
+    },
+  ]);
+});
+
+test('logs unknown Flutterwave request outcomes without changing processing status', async () => {
+  const { result, calls } = await executeFlutterwaveRequestFailure(Object.assign(new Error('timeout'), {
+    name: 'FlutterwaveRequestError',
+    status: 502,
+    outcomeUnknown: true,
+    originalHttpStatus: 504,
+    providerStatus: 'error',
+    providerCode: 'TEMPORARY_FAILURE',
+  }));
+
+  expect(result).toMatchObject({ status: 'PROCESSING', manualReviewRequired: true });
+  expect(calls).toContainEqual([
+    'flutterwave_withdrawal_request_failed',
+    expect.objectContaining({ withdrawalId, outcomeUnknown: true }),
+  ]);
+});
+
+test('Flutterwave withdrawal diagnostics exclude payout details and raw provider response', async () => {
+  const error = Object.assign(new Error('do not log this provider message'), {
+    name: 'FlutterwaveRequestError',
+    status: 422,
+    outcomeUnknown: false,
+    originalHttpStatus: 422,
+    providerStatus: 'error',
+    providerCode: 'INVALID_ACCOUNT',
+    rawProviderResponse: 'raw-provider-response-must-not-be-logged',
+  });
+  const { calls } = await executeFlutterwaveRequestFailure(error);
+  const serializedCalls = JSON.stringify(calls);
+
+  expect(serializedCalls).toContain('flutterwave_withdrawal_request_failed');
+  expect(serializedCalls).not.toContain('raw-provider-response-must-not-be-logged');
+  expect(serializedCalls).not.toContain('do not log this provider message');
+  expect(serializedCalls).not.toContain('0123456789');
+  expect(serializedCalls).not.toContain('Jane Doe');
 });
 
 test('definitive Flutterwave pre-submission rejection releases reservation without storing a merchant reference as transfer ID', async () => {

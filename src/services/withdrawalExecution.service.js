@@ -551,6 +551,17 @@ export const executeWithdrawal = async (withdrawalId) => {
     }
     return applyOutcome({ withdrawalId, status, providerTransfer: transfer });
   } catch (error) {
+    if (payoutProvider === 'FLUTTERWAVE' && error?.name === 'FlutterwaveRequestError') {
+      console.error('flutterwave_withdrawal_request_failed', {
+        withdrawalId,
+        provider: 'FLUTTERWAVE',
+        originalHttpStatus: error.originalHttpStatus ?? null,
+        providerStatus: error.providerStatus ?? null,
+        providerCode: error.providerCode ?? null,
+        normalizedStatus: error.status ?? null,
+        outcomeUnknown: Boolean(error.outcomeUnknown),
+      });
+    }
     const definitiveRejection = payoutProvider === 'FLUTTERWAVE'
       ? error?.name === 'FlutterwaveRequestError' && !error.outcomeUnknown && [422, 503].includes(error.status)
       : error?.name === 'PaystackRequestError' && error.retryable === false;
