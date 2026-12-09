@@ -685,6 +685,7 @@ test('logs safe diagnostic metadata for a definitive Flutterwave rejection', asy
     originalHttpStatus: 422,
     providerStatus: 'error',
     providerCode: 'INVALID_ACCOUNT',
+    providerMessage: 'Account [REDACTED] could not be verified',
   }));
 
   expect(result).toMatchObject({ status: 'FAILED' });
@@ -696,6 +697,7 @@ test('logs safe diagnostic metadata for a definitive Flutterwave rejection', asy
       originalHttpStatus: 422,
       providerStatus: 'error',
       providerCode: 'INVALID_ACCOUNT',
+      providerMessage: 'Account [REDACTED] could not be verified',
       normalizedStatus: 422,
       outcomeUnknown: false,
     },
@@ -710,12 +712,17 @@ test('logs unknown Flutterwave request outcomes without changing processing stat
     originalHttpStatus: 504,
     providerStatus: 'error',
     providerCode: 'TEMPORARY_FAILURE',
+    providerMessage: 'Account [REDACTED] could not be verified',
   }));
 
   expect(result).toMatchObject({ status: 'PROCESSING', manualReviewRequired: true });
   expect(calls).toContainEqual([
     'flutterwave_withdrawal_request_failed',
-    expect.objectContaining({ withdrawalId, outcomeUnknown: true }),
+    expect.objectContaining({
+      withdrawalId,
+      providerMessage: 'Account [REDACTED] could not be verified',
+      outcomeUnknown: true,
+    }),
   ]);
 });
 
@@ -727,6 +734,7 @@ test('Flutterwave withdrawal diagnostics exclude payout details and raw provider
     originalHttpStatus: 422,
     providerStatus: 'error',
     providerCode: 'INVALID_ACCOUNT',
+    providerMessage: 'Contact [REDACTED] at [REDACTED], account [REDACTED]',
     rawProviderResponse: 'raw-provider-response-must-not-be-logged',
   });
   const { calls } = await executeFlutterwaveRequestFailure(error);
@@ -735,6 +743,10 @@ test('Flutterwave withdrawal diagnostics exclude payout details and raw provider
   expect(serializedCalls).toContain('flutterwave_withdrawal_request_failed');
   expect(serializedCalls).not.toContain('raw-provider-response-must-not-be-logged');
   expect(serializedCalls).not.toContain('do not log this provider message');
+  expect(serializedCalls).toContain('Contact [REDACTED] at [REDACTED], account [REDACTED]');
+  expect(serializedCalls).not.toContain('jane@example.com');
+  expect(serializedCalls).not.toContain('+234 803-123-4567');
+  expect(serializedCalls).not.toContain('123456789012');
   expect(serializedCalls).not.toContain('0123456789');
   expect(serializedCalls).not.toContain('Jane Doe');
 });

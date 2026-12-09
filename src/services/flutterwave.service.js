@@ -16,6 +16,7 @@ export class FlutterwaveRequestError extends Error {
     originalHttpStatus,
     providerStatus,
     providerCode,
+    providerMessage,
   } = {}) {
     super(message);
     this.name = 'FlutterwaveRequestError';
@@ -24,8 +25,30 @@ export class FlutterwaveRequestError extends Error {
     if (originalHttpStatus !== undefined) this.originalHttpStatus = originalHttpStatus;
     if (providerStatus !== undefined) this.providerStatus = providerStatus;
     if (providerCode !== undefined) this.providerCode = providerCode;
+    this.providerMessage = sanitizeProviderMessage(providerMessage);
   }
 }
+
+const sanitizeProviderMessage = (value) => {
+  if (typeof value !== 'string') return null;
+
+  const sanitized = value
+    .replace(/[\u0000-\u001f\u007f-\u009f]/g, ' ')
+    .replace(/\b[A-Z0-9._%+-]+@[A-Z0-9.-]+\.[A-Z]{2,}\b/gi, '[REDACTED]')
+    .replace(/\bBearer\s+[A-Za-z0-9._~+/-]+=*/gi, 'Bearer [REDACTED]')
+    .replace(/\b(?:FLWSECK|FLWPUBK|sk|pk)[-_](?:TEST|LIVE)[-_]?[A-Za-z0-9_-]{8,}\b/gi, '[REDACTED]')
+    .replace(/\beyJ[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]{10,}\b/g, '[REDACTED]')
+    .replace(
+      /\b(api[\s_-]?key|client[\s_-]?secret|private[\s_-]?key|encryption[\s_-]?key|secret(?:[\s_-]?key)?|access[\s_-]?token|refresh[\s_-]?token|webhook[\s_-]?(?:secret|hash|token)|authorization|password|token|jwt)\b\s*[:=]\s*(?:"[^"]*"|'[^']*'|[^\s,;]+)/gi,
+      '$1=[REDACTED]',
+    )
+    .replace(/(?:\+?\d[\d\s().-]*\d)/g, (sequence) => (
+      sequence.replace(/\D/g, '').length >= 7 ? '[REDACTED]' : sequence
+    ))
+    .trim();
+
+  return sanitized ? sanitized.slice(0, 200) : null;
+};
 
 const safeProviderStatus = (value) => (
   value === 'error' || value === 'success' ? value : undefined
@@ -86,6 +109,7 @@ const requestFlutterwave = async (path, options = {}) => {
       originalHttpStatus: response.status,
       providerStatus: safeProviderStatus(payload?.status),
       providerCode: safeProviderCode(payload?.code),
+      providerMessage: payload?.message,
       },
     );
   }

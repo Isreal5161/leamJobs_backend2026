@@ -61,6 +61,67 @@ test('retains expected provider status and symbolic diagnostic code without reta
   expect(JSON.stringify(error)).not.toContain('0123456789');
 });
 
+const getFlutterwaveErrorForMessage = async (message) => {
+  fetchMock.mockResolvedValue(response({ status: 'error', message }, 400));
+  return resolveFlutterwaveBankAccount({ accountNumber: '0123456789', bankCode: '058' })
+    .catch((error) => error);
+};
+
+test('preserves a normal sanitized provider rejection message', async () => {
+  const error = await getFlutterwaveErrorForMessage('Invalid beneficiary account');
+
+  expect(error.providerMessage).toBe('Invalid beneficiary account');
+  expect(error.message).toBe('Flutterwave declined this operation. Contact support if the issue persists.');
+});
+
+test('redacts email addresses from provider messages', async () => {
+  const error = await getFlutterwaveErrorForMessage('Account for jane.doe@example.com could not be verified');
+
+  expect(error.providerMessage).toBe('Account for [REDACTED] could not be verified');
+  expect(error.providerMessage).not.toContain('jane.doe@example.com');
+});
+
+test('redacts phone numbers and long numeric sequences from provider messages', async () => {
+  const error = await getFlutterwaveErrorForMessage('Phone +234 803-123-4567 and account 123456789012 are invalid');
+
+  expect(error.providerMessage).toBe('Phone [REDACTED] and account [REDACTED] are invalid');
+  expect(JSON.stringify(error)).not.toContain('+234 803-123-4567');
+  expect(JSON.stringify(error)).not.toContain('123456789012');
+});
+
+test('redacts bearer credentials, labeled secrets, and token-shaped values', async () => {
+  const bearer = await getFlutterwaveErrorForMessage('Authorization: Bearer abc.def-123');
+  const labeledSecret = await getFlutterwaveErrorForMessage('api_key=FLWSECK_TEST-super-secret-key token=secret-value');
+  const clientSecret = await getFlutterwaveErrorForMessage('client_secret=private-value private_key=key-value');
+  const jwt = await getFlutterwaveErrorForMessage('Request token eyJabcdefghijk.abcdefghijk.abcdefghijk was rejected');
+
+  expect(bearer.providerMessage).toBe('Authorization=[REDACTED] [REDACTED]');
+  expect(labeledSecret.providerMessage).toBe('api_key=[REDACTED] token=[REDACTED]');
+  expect(clientSecret.providerMessage).toBe('client_secret=[REDACTED] private_key=[REDACTED]');
+  expect(jwt.providerMessage).toBe('Request token [REDACTED] was rejected');
+  expect(JSON.stringify([bearer, labeledSecret, clientSecret, jwt])).not.toContain('super-secret-key');
+  expect(JSON.stringify([bearer, labeledSecret, clientSecret, jwt])).not.toContain('secret-value');
+  expect(JSON.stringify([bearer, labeledSecret, clientSecret, jwt])).not.toContain('private-value');
+  expect(JSON.stringify([bearer, labeledSecret, clientSecret, jwt])).not.toContain('abc.def-123');
+});
+
+test('truncates sanitized provider messages to 200 characters', async () => {
+  const error = await getFlutterwaveErrorForMessage('x'.repeat(250));
+
+  expect(error.providerMessage).toHaveLength(200);
+});
+
+test.each([
+  ['missing', undefined],
+  ['null', null],
+  ['non-string', { message: 'not a string' }],
+  ['empty', ' \t\r\n '],
+])('uses null when the provider message is %s', async (_label, message) => {
+  const error = await getFlutterwaveErrorForMessage(message);
+
+  expect(error.providerMessage).toBeNull();
+});
+
 test('retains success as an expected provider status in an HTTP error response', async () => {
   fetchMock.mockResolvedValue(response({ status: 'success', code: 'INVALID_ACCOUNT' }, 400));
 

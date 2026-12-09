@@ -558,6 +558,7 @@ export const executeWithdrawal = async (withdrawalId) => {
         originalHttpStatus: error.originalHttpStatus ?? null,
         providerStatus: error.providerStatus ?? null,
         providerCode: error.providerCode ?? null,
+        providerMessage: error.providerMessage ?? null,
         normalizedStatus: error.status ?? null,
         outcomeUnknown: Boolean(error.outcomeUnknown),
       });
