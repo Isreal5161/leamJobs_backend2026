@@ -36,10 +36,10 @@ const sanitizeProviderMessage = (value) => {
     .replace(/[\u0000-\u001f\u007f-\u009f]/g, ' ')
     .replace(/\b[A-Z0-9._%+-]+@[A-Z0-9.-]+\.[A-Z]{2,}\b/gi, '[REDACTED]')
     .replace(/\bBearer\s+[A-Za-z0-9._~+/-]+=*/gi, 'Bearer [REDACTED]')
-    .replace(/\b(?:FLWSECK|FLWPUBK|sk|pk)[-_](?:TEST|LIVE)[-_]?[A-Za-z0-9_-]{8,}\b/gi, '[REDACTED]')
-    .replace(/\beyJ[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]{10,}\b/g, '[REDACTED]')
+    .replace(/\b(?:(?:FLWSECK|FLWPUBK)(?:_(?:TEST|LIVE))?-[A-Za-z0-9_-]{8,}|(?:sk|pk)_(?:test|live)_[A-Za-z0-9_-]{8,})\b/gi, '[REDACTED]')
+    .replace(/\beyJ[A-Za-z0-9_-]*\.[A-Za-z0-9_-]+\.[A-Za-z0-9_-]+\b/g, '[REDACTED]')
     .replace(
-      /\b(api[\s_-]?key|client[\s_-]?secret|private[\s_-]?key|encryption[\s_-]?key|secret(?:[\s_-]?key)?|access[\s_-]?token|refresh[\s_-]?token|webhook[\s_-]?(?:secret|hash|token)|authorization|password|token|jwt)\b\s*[:=]\s*(?:"[^"]*"|'[^']*'|[^\s,;]+)/gi,
+      /\b(api[\s_-]?key|client[\s_-]?secret|private[\s_-]?key|encryption[\s_-]?key|secret(?:[\s_-]?key)?|access[\s_-]?token|refresh[\s_-]?token|webhook[\s_-]?(?:secret|hash|token)|authorization|password|token|jwt)\b\s*[:=]\s*(?:Bearer\s+\[REDACTED\]|"[^"]*"|'[^']*'|[^\s,;]+)/gi,
       '$1=[REDACTED]',
     )
     .replace(/(?:\+?\d[\d\s().-]*\d)/g, (sequence) => (

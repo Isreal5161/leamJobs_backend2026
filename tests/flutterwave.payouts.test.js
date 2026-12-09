@@ -74,6 +74,17 @@ test('preserves a normal sanitized provider rejection message', async () => {
   expect(error.message).toBe('Flutterwave declined this operation. Contact support if the issue persists.');
 });
 
+test.each([
+  'Invalid bank code',
+  'Invalid account details',
+  'Insufficient balance',
+  'Transfers to this bank are restricted',
+])('preserves useful provider rejection: %s', async (message) => {
+  const error = await getFlutterwaveErrorForMessage(message);
+
+  expect(error.providerMessage).toBe(message);
+});
+
 test('redacts email addresses from provider messages', async () => {
   const error = await getFlutterwaveErrorForMessage('Account for jane.doe@example.com could not be verified');
 
@@ -92,17 +103,35 @@ test('redacts phone numbers and long numeric sequences from provider messages', 
 test('redacts bearer credentials, labeled secrets, and token-shaped values', async () => {
   const bearer = await getFlutterwaveErrorForMessage('Authorization: Bearer abc.def-123');
   const labeledSecret = await getFlutterwaveErrorForMessage('api_key=FLWSECK_TEST-super-secret-key token=secret-value');
+  const productionSecret = await getFlutterwaveErrorForMessage('api_key=FLWSECK-production-secret-value');
+  const publicKey = await getFlutterwaveErrorForMessage('public key FLWPUBK_TEST-public-value-123');
   const clientSecret = await getFlutterwaveErrorForMessage('client_secret=private-value private_key=key-value');
-  const jwt = await getFlutterwaveErrorForMessage('Request token eyJabcdefghijk.abcdefghijk.abcdefghijk was rejected');
+  const jwt = await getFlutterwaveErrorForMessage('Request token eyJabc.eyJpayload.sig was rejected');
 
-  expect(bearer.providerMessage).toBe('Authorization=[REDACTED] [REDACTED]');
+  expect(bearer.providerMessage).toBe('Authorization=[REDACTED]');
   expect(labeledSecret.providerMessage).toBe('api_key=[REDACTED] token=[REDACTED]');
+  expect(productionSecret.providerMessage).toBe('api_key=[REDACTED]');
+  expect(publicKey.providerMessage).toBe('public key [REDACTED]');
   expect(clientSecret.providerMessage).toBe('client_secret=[REDACTED] private_key=[REDACTED]');
   expect(jwt.providerMessage).toBe('Request token [REDACTED] was rejected');
-  expect(JSON.stringify([bearer, labeledSecret, clientSecret, jwt])).not.toContain('super-secret-key');
-  expect(JSON.stringify([bearer, labeledSecret, clientSecret, jwt])).not.toContain('secret-value');
-  expect(JSON.stringify([bearer, labeledSecret, clientSecret, jwt])).not.toContain('private-value');
-  expect(JSON.stringify([bearer, labeledSecret, clientSecret, jwt])).not.toContain('abc.def-123');
+  expect(JSON.stringify([bearer, labeledSecret, productionSecret, publicKey, clientSecret, jwt])).not.toContain('super-secret-key');
+  expect(JSON.stringify([bearer, labeledSecret, productionSecret, publicKey, clientSecret, jwt])).not.toContain('production-secret-value');
+  expect(JSON.stringify([bearer, labeledSecret, productionSecret, publicKey, clientSecret, jwt])).not.toContain('public-value-123');
+  expect(JSON.stringify([bearer, labeledSecret, productionSecret, publicKey, clientSecret, jwt])).not.toContain('secret-value');
+  expect(JSON.stringify([bearer, labeledSecret, productionSecret, publicKey, clientSecret, jwt])).not.toContain('private-value');
+  expect(JSON.stringify([bearer, labeledSecret, productionSecret, publicKey, clientSecret, jwt])).not.toContain('abc.def-123');
+  expect(JSON.stringify([bearer, labeledSecret, productionSecret, publicKey, clientSecret, jwt])).not.toContain('eyJpayload');
+});
+
+test('does not preserve the raw provider message in the request error', async () => {
+  const rawMessage = 'Invalid account for jane@example.com, phone +234 803-123-4567, key FLWSECK_TEST-sensitive-value';
+  const error = await getFlutterwaveErrorForMessage(rawMessage);
+
+  expect(error.providerMessage).toBe('Invalid account for [REDACTED], phone [REDACTED], key [REDACTED]');
+  expect(JSON.stringify(error)).not.toContain(rawMessage);
+  expect(JSON.stringify(error)).not.toContain('jane@example.com');
+  expect(JSON.stringify(error)).not.toContain('+234 803-123-4567');
+  expect(JSON.stringify(error)).not.toContain('sensitive-value');
 });
 
 test('truncates sanitized provider messages to 200 characters', async () => {
