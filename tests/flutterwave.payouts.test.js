@@ -8,7 +8,9 @@ global.fetch = fetchMock;
 const {
   createFlutterwaveTransfer,
   getFlutterwaveBanks,
+  getFlutterwaveTransactionsByReference,
   getFlutterwaveTransferById,
+  initializeFlutterwavePayment,
   normalizeFlutterwaveTransferStatus,
   resolveFlutterwaveBankAccount,
 } = await import('../src/services/flutterwave.service.js');
@@ -35,6 +37,45 @@ test('resolves Nigerian bank account details without trusting a client account n
   const [url, options] = fetchMock.mock.calls[0];
   expect(url).toBe('https://api.flutterwave.com/v3/accounts/resolve');
   expect(JSON.parse(options.body)).toEqual({ account_number: '0123456789', account_bank: '058' });
+});
+
+test('initializes hosted contract checkout with a 24-hour session duration', async () => {
+  fetchMock.mockResolvedValue(response({ status: 'success', data: { link: 'https://checkout.test', tx_ref: 'contract-ref' } }));
+
+  await expect(initializeFlutterwavePayment({
+    amount: '525000.00',
+    currency: 'NGN',
+    email: 'employer@example.com',
+    txRef: 'contract-ref',
+    meta: { contractId: 'contract-id' },
+  })).resolves.toEqual({ checkoutUrl: 'https://checkout.test', providerReference: 'contract-ref' });
+
+  const [url, options] = fetchMock.mock.calls[0];
+  expect(url).toBe('https://api.flutterwave.com/v3/payments');
+  expect(JSON.parse(options.body).configurations).toEqual({ session_duration: 1440 });
+});
+
+test('lists Flutterwave transactions by reference with the supplied date range and page', async () => {
+  fetchMock.mockResolvedValue(response({
+    status: 'success',
+    data: [{ id: 12345, tx_ref: 'contract-ref' }],
+    meta: { page_info: { total_pages: 2 } },
+  }));
+
+  await expect(getFlutterwaveTransactionsByReference({
+    txRef: 'contract-ref',
+    from: '2026-10-11',
+    to: '2026-10-12',
+    page: 2,
+  })).resolves.toEqual({ transactions: [{ id: 12345, tx_ref: 'contract-ref' }], totalPages: 2 });
+
+  const [url] = fetchMock.mock.calls[0];
+  const requestUrl = new URL(url);
+  expect(requestUrl.pathname).toBe('/v3/transactions');
+  expect(requestUrl.searchParams.get('tx_ref')).toBe('contract-ref');
+  expect(requestUrl.searchParams.get('from')).toBe('2026-10-11');
+  expect(requestUrl.searchParams.get('to')).toBe('2026-10-12');
+  expect(requestUrl.searchParams.get('page')).toBe('2');
 });
 
 test('retains expected provider status and symbolic diagnostic code without retaining the payload', async () => {

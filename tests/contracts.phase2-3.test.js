@@ -88,6 +88,7 @@ let storedPayment;
 
 jest.unstable_mockModule('../src/config/database.js', () => ({ prisma: mockPrisma, checkDatabaseHealth: jest.fn() }));
 jest.unstable_mockModule('../src/services/flutterwave.service.js', () => ({
+  getFlutterwaveTransactionsByReference: jest.fn(),
   initializeFlutterwavePayment: jest.fn(),
   verifyFlutterwaveTransaction: jest.fn(),
   assertFlutterwaveWebhookSignature: jest.fn(),
@@ -96,7 +97,11 @@ jest.unstable_mockModule('../src/services/notification.service.js', () => ({
   createNotification: jest.fn().mockResolvedValue({ id: 'notification-1' }),
 }));
 
-const { initializeFlutterwavePayment, verifyFlutterwaveTransaction } = await import('../src/services/flutterwave.service.js');
+const {
+  getFlutterwaveTransactionsByReference,
+  initializeFlutterwavePayment,
+  verifyFlutterwaveTransaction,
+} = await import('../src/services/flutterwave.service.js');
 const { createNotification } = await import('../src/services/notification.service.js');
 const { initializeContractPayment, verifyContractPayment } = await import('../src/services/contractPayment.service.js');
 const { submitContractCompletion, confirmContractCompletion } = await import('../src/services/contract.service.js');
@@ -104,6 +109,7 @@ const { env } = await import('../src/config/env.js');
 
 beforeEach(() => {
   jest.clearAllMocks();
+  getFlutterwaveTransactionsByReference.mockResolvedValue({ transactions: [], totalPages: 1 });
   env.LEAMJOBS_FREELANCE_PAYMENTS_ENABLED = true;
   env.LEAMJOBS_FREELANCE_CONTRACT_FUNDING_ENABLED = true;
   env.LEAMJOBS_FREELANCE_ESCROW_RELEASE_ENABLED = true;

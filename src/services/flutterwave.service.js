@@ -127,6 +127,7 @@ export const initializeFlutterwavePayment = async ({ amount, currency, email, cu
       payment_options: 'card,banktransfer,ussd',
       customer: { email, ...(customerName ? { name: customerName } : {}) },
       meta,
+      configurations: { session_duration: 1440 },
       customizations: { title },
     }),
   });
@@ -144,6 +145,26 @@ export const verifyFlutterwaveTransaction = async (transactionId) => {
   const payload = await requestFlutterwave(`/transactions/${encodeURIComponent(transactionId)}/verify`, { method: 'GET' });
   if (!payload?.data) throw new FlutterwaveRequestError('Flutterwave returned no transaction data');
   return payload.data;
+};
+
+export const getFlutterwaveTransactionsByReference = async ({ txRef, from, to, page = 1 }) => {
+  if (typeof txRef !== 'string' || !txRef.trim()
+    || !/^\d{4}-\d{2}-\d{2}$/.test(from)
+    || !/^\d{4}-\d{2}-\d{2}$/.test(to)
+    || !Number.isInteger(page) || page < 1) {
+    throw new FlutterwaveRequestError('A valid Flutterwave transaction reference and date range are required', { status: 422 });
+  }
+  const query = new URLSearchParams({ from, to, tx_ref: txRef, page: String(page) });
+  const payload = await requestFlutterwave(`/transactions?${query.toString()}`, { method: 'GET' });
+  if (!Array.isArray(payload?.data)) {
+    throw new FlutterwaveRequestError('Flutterwave returned an invalid transaction list');
+  }
+  return {
+    transactions: payload.data,
+    totalPages: Number.isInteger(payload.meta?.page_info?.total_pages)
+      ? payload.meta.page_info.total_pages
+      : 1,
+  };
 };
 
 export const getFlutterwaveBanks = async (countryCode = 'NG') => {

@@ -84,6 +84,7 @@ export const contractSelect = {
               paymentType: true,
               provider: true,
               providerReference: true,
+              metadata: true,
               verifiedAt: true,
               createdAt: true,
             },
@@ -637,6 +638,10 @@ export const mapContract = (
         paymentType: payment.paymentType,
         provider: payment.provider ?? null,
         providerReference: payment.providerReference ?? null,
+        manualReviewRequired: payment.metadata?.manualReviewRequired === true,
+        manualReviewReason: typeof payment.metadata?.manualReviewReason === 'string'
+          ? payment.metadata.manualReviewReason
+          : null,
         verifiedAt: payment.verifiedAt,
         createdAt: payment.createdAt,
       })),

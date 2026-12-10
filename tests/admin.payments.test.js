@@ -123,7 +123,35 @@ test('exposes only the manual-review indicator and subscription status for recon
     context: expect.objectContaining({ subscriptionStatus: 'CANCELLED' }),
   }));
   expect(response.body.data.items[0].metadata).toBeUndefined();
-  expect(response.body.data.items[0].manualReviewReason).toBeUndefined();
+  expect(response.body.data.items[0].manualReviewReason).toBeNull();
+  expect(response.body.data.items[0].manualReviewReasons).toEqual([]);
+  expect(response.body.data.items[0].additionalProviderTransactionIds).toEqual([]);
+});
+
+test('exposes multiple Flutterwave success details without exposing payment metadata', async () => {
+  mockPrisma.payment.findMany.mockResolvedValue([{
+    ...payment(),
+    metadata: {
+      manualReviewRequired: true,
+      manualReviewReason: 'MULTIPLE_PROVIDER_SUCCESSES',
+      manualReviewReasons: ['CONTRACT_NOT_FUNDABLE'],
+      additionalProviderTransactionIds: ['987654', 'not-an-id', 12345],
+      privateProviderPayload: { secret: 'must-not-be-exposed' },
+    },
+  }]);
+
+  const response = await request(app)
+    .get('/api/admin/payments')
+    .set('Authorization', `Bearer ${token('ADMIN', adminId)}`);
+
+  expect(response.status).toBe(200);
+  expect(response.body.data.items[0]).toEqual(expect.objectContaining({
+    manualReviewRequired: true,
+    manualReviewReason: 'MULTIPLE_PROVIDER_SUCCESSES',
+    manualReviewReasons: ['MULTIPLE_PROVIDER_SUCCESSES', 'CONTRACT_NOT_FUNDABLE'],
+    additionalProviderTransactionIds: ['987654'],
+  }));
+  expect(JSON.stringify(response.body.data.items[0])).not.toContain('must-not-be-exposed');
 });
 
 test('supports cursor pagination and empty results', async () => {

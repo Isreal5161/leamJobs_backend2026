@@ -4,7 +4,10 @@ import { env } from './config/env.js';
 import { connectDatabase, disconnectDatabase } from './config/database.js';
 import cron from 'node-cron';
 import { processJobAlerts } from './services/jobAlerts.service.js';
-import { processPendingContractWebhookEvents } from './services/contractPayment.service.js';
+import {
+  processPendingContractPaymentReconciliation,
+  processPendingContractWebhookEvents,
+} from './services/contractPayment.service.js';
 import { expireBasicAvailabilityAllowances } from './services/seekerAvailability.service.js';
 import { closeEmailTransport, waitForActiveEmailDispatches } from './services/email.service.js';
 
@@ -47,6 +50,7 @@ const startServer = async () => {
 
     let activeJobAlertProcessing = null;
     let activeContractWebhookRecovery = null;
+    let activeContractPaymentReconciliation = null;
     let activeAvailabilityExpiry = null;
     const jobAlertSchedule = cron.schedule('0 * * * *', () => {
       if (activeJobAlertProcessing) return;
@@ -66,6 +70,15 @@ const startServer = async () => {
         }))
         .finally(() => { activeContractWebhookRecovery = null; });
     }, { scheduled: env.NODE_ENV !== 'test' });
+    const contractPaymentReconciliationSchedule = cron.schedule('*/5 * * * *', () => {
+      if (activeContractPaymentReconciliation) return;
+      activeContractPaymentReconciliation = processPendingContractPaymentReconciliation()
+        .catch((error) => console.error('Scheduled contract payment reconciliation failed:', {
+          errorName: typeof error?.name === 'string' ? error.name : 'Error',
+          ...(typeof error?.code === 'string' ? { errorCode: error.code } : {}),
+        }))
+        .finally(() => { activeContractPaymentReconciliation = null; });
+    }, { scheduled: env.NODE_ENV !== 'test' });
     const availabilityExpirySchedule = cron.schedule('* * * * *', () => {
       if (activeAvailabilityExpiry) return;
       activeAvailabilityExpiry = expireBasicAvailabilityAllowances()
@@ -83,9 +96,15 @@ const startServer = async () => {
       console.log(`${signal} received, shutting down gracefully...`);
       jobAlertSchedule.stop();
       contractWebhookSchedule.stop();
+      contractPaymentReconciliationSchedule.stop();
       availabilityExpirySchedule.stop();
       server.close(async () => {
-        await Promise.all([activeJobAlertProcessing, activeContractWebhookRecovery, activeAvailabilityExpiry]);
+        await Promise.all([
+          activeJobAlertProcessing,
+          activeContractWebhookRecovery,
+          activeContractPaymentReconciliation,
+          activeAvailabilityExpiry,
+        ]);
         await waitForActiveEmailDispatches();
         closeEmailTransport();
         await disconnectDatabase();

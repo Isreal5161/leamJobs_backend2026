@@ -56,6 +56,18 @@ const mapPayment = (payment) => {
     currency: payment.currency,
     status: payment.status,
     manualReviewRequired: payment.metadata?.manualReviewRequired === true,
+    manualReviewReason: typeof payment.metadata?.manualReviewReason === 'string'
+      ? payment.metadata.manualReviewReason
+      : null,
+    manualReviewReasons: [...new Set([
+      ...(typeof payment.metadata?.manualReviewReason === 'string' ? [payment.metadata.manualReviewReason] : []),
+      ...(Array.isArray(payment.metadata?.manualReviewReasons)
+        ? payment.metadata.manualReviewReasons.filter((reason) => typeof reason === 'string')
+        : []),
+    ])],
+    additionalProviderTransactionIds: Array.isArray(payment.metadata?.additionalProviderTransactionIds)
+      ? payment.metadata.additionalProviderTransactionIds.filter((id) => typeof id === 'string' && /^\d+$/.test(id))
+      : [],
     verifiedAt: payment.verifiedAt,
     createdAt: payment.createdAt,
     updatedAt: payment.updatedAt,
