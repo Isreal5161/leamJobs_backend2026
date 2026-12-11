@@ -39,7 +39,7 @@ test('resolves Nigerian bank account details without trusting a client account n
   expect(JSON.parse(options.body)).toEqual({ account_number: '0123456789', account_bank: '058' });
 });
 
-test('initializes hosted contract checkout with a 24-hour session duration', async () => {
+test('initializes hosted Flutterwave checkout with a 15-minute session duration', async () => {
   fetchMock.mockResolvedValue(response({ status: 'success', data: { link: 'https://checkout.test', tx_ref: 'contract-ref' } }));
 
   await expect(initializeFlutterwavePayment({
@@ -52,7 +52,7 @@ test('initializes hosted contract checkout with a 24-hour session duration', asy
 
   const [url, options] = fetchMock.mock.calls[0];
   expect(url).toBe('https://api.flutterwave.com/v3/payments');
-  expect(JSON.parse(options.body).configurations).toEqual({ session_duration: 1440 });
+  expect(JSON.parse(options.body).configurations).toEqual({ session_duration: 15 });
 });
 
 test('lists Flutterwave transactions by reference with the supplied date range and page', async () => {

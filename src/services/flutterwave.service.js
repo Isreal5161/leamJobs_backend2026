@@ -1,6 +1,9 @@
 import crypto from 'node:crypto';
 import { env } from '../config/env.js';
 
+export const FLUTTERWAVE_CHECKOUT_SESSION_MINUTES = 15;
+export const FLUTTERWAVE_CHECKOUT_SESSION_MS = FLUTTERWAVE_CHECKOUT_SESSION_MINUTES * 60 * 1000;
+
 export class FlutterwaveConfigurationError extends Error {
   constructor(message) {
     super(message);
@@ -127,7 +130,7 @@ export const initializeFlutterwavePayment = async ({ amount, currency, email, cu
       payment_options: 'card,banktransfer,ussd',
       customer: { email, ...(customerName ? { name: customerName } : {}) },
       meta,
-      configurations: { session_duration: 1440 },
+      configurations: { session_duration: FLUTTERWAVE_CHECKOUT_SESSION_MINUTES },
       customizations: { title },
     }),
   });

@@ -8,6 +8,7 @@ import {
   processPendingContractPaymentReconciliation,
   processPendingContractWebhookEvents,
 } from './services/contractPayment.service.js';
+import { processPendingSeekerSubscriptionReconciliation } from './services/seekerSubscription.service.js';
 import { expireBasicAvailabilityAllowances } from './services/seekerAvailability.service.js';
 import { closeEmailTransport, waitForActiveEmailDispatches } from './services/email.service.js';
 
@@ -51,6 +52,7 @@ const startServer = async () => {
     let activeJobAlertProcessing = null;
     let activeContractWebhookRecovery = null;
     let activeContractPaymentReconciliation = null;
+    let activeSubscriptionPaymentReconciliation = null;
     let activeAvailabilityExpiry = null;
     const jobAlertSchedule = cron.schedule('0 * * * *', () => {
       if (activeJobAlertProcessing) return;
@@ -79,6 +81,15 @@ const startServer = async () => {
         }))
         .finally(() => { activeContractPaymentReconciliation = null; });
     }, { scheduled: env.NODE_ENV !== 'test' });
+    const subscriptionPaymentReconciliationSchedule = cron.schedule('*/5 * * * *', () => {
+      if (activeSubscriptionPaymentReconciliation) return;
+      activeSubscriptionPaymentReconciliation = processPendingSeekerSubscriptionReconciliation()
+        .catch((error) => console.error('Scheduled subscription payment reconciliation failed:', {
+          errorName: typeof error?.name === 'string' ? error.name : 'Error',
+          ...(typeof error?.code === 'string' ? { errorCode: error.code } : {}),
+        }))
+        .finally(() => { activeSubscriptionPaymentReconciliation = null; });
+    }, { scheduled: env.NODE_ENV !== 'test' });
     const availabilityExpirySchedule = cron.schedule('* * * * *', () => {
       if (activeAvailabilityExpiry) return;
       activeAvailabilityExpiry = expireBasicAvailabilityAllowances()
@@ -97,12 +108,14 @@ const startServer = async () => {
       jobAlertSchedule.stop();
       contractWebhookSchedule.stop();
       contractPaymentReconciliationSchedule.stop();
+      subscriptionPaymentReconciliationSchedule.stop();
       availabilityExpirySchedule.stop();
       server.close(async () => {
         await Promise.all([
           activeJobAlertProcessing,
           activeContractWebhookRecovery,
           activeContractPaymentReconciliation,
+          activeSubscriptionPaymentReconciliation,
           activeAvailabilityExpiry,
         ]);
         await waitForActiveEmailDispatches();

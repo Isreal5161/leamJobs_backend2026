@@ -39,12 +39,16 @@ export const validateSeekerSubscriptionVerification = (req, res, next) => {
 export const validateSeekerSubscriptionCancellation = (req, res, next) => {
   const result = z.object({
     providerReference: z.string().trim().min(1).max(200),
+    transactionId: z.union([z.string().trim().min(1), z.number().int().positive()]).optional(),
   }).strict().safeParse(req.body ?? {});
 
   if (!result.success) {
     return res.status(400).json({ message: 'Validation failed', errors: result.error.issues });
   }
 
-  req.validatedBody = result.data;
+  req.validatedBody = {
+    providerReference: result.data.providerReference,
+    transactionId: result.data.transactionId ? String(result.data.transactionId) : undefined,
+  };
   return next();
 };

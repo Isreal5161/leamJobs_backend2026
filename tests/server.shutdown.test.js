@@ -7,6 +7,8 @@ const mockScheduleHandles = [];
 const mockDisconnectDatabase = jest.fn().mockResolvedValue(undefined);
 const mockProcessJobAlerts = jest.fn();
 const mockProcessPendingRecovery = jest.fn();
+const mockProcessContractPaymentReconciliation = jest.fn();
+const mockProcessSubscriptionPaymentReconciliation = jest.fn();
 const mockExpireBasicAvailabilityAllowances = jest.fn();
 const mockCloseEmailTransport = jest.fn();
 const mockWaitForActiveEmailDispatches = jest.fn().mockResolvedValue([]);
@@ -39,6 +41,10 @@ jest.unstable_mockModule('../src/services/jobAlerts.service.js', () => ({
 }));
 jest.unstable_mockModule('../src/services/contractPayment.service.js', () => ({
   processPendingContractWebhookEvents: mockProcessPendingRecovery,
+  processPendingContractPaymentReconciliation: mockProcessContractPaymentReconciliation,
+}));
+jest.unstable_mockModule('../src/services/seekerSubscription.service.js', () => ({
+  processPendingSeekerSubscriptionReconciliation: mockProcessSubscriptionPaymentReconciliation,
 }));
 jest.unstable_mockModule('../src/services/seekerAvailability.service.js', () => ({
   expireBasicAvailabilityAllowances: mockExpireBasicAvailabilityAllowances,
@@ -51,8 +57,11 @@ jest.unstable_mockModule('../src/services/email.service.js', () => ({
 test('shutdown stops cron and waits for active scheduled work before disconnecting', async () => {
   let finishJobAlerts;
   let finishRecovery;
+  let finishSubscriptionReconciliation;
   mockProcessJobAlerts.mockReturnValue(new Promise((resolve) => { finishJobAlerts = resolve; }));
   mockProcessPendingRecovery.mockReturnValue(new Promise((resolve) => { finishRecovery = resolve; }));
+  mockProcessContractPaymentReconciliation.mockResolvedValue({ reconciled: 0 });
+  mockProcessSubscriptionPaymentReconciliation.mockReturnValue(new Promise((resolve) => { finishSubscriptionReconciliation = resolve; }));
   mockExpireBasicAvailabilityAllowances.mockResolvedValue(0);
   mockServerClose.mockImplementation((callback) => { mockHandlers.serverClose = callback(); });
   const onSpy = jest.spyOn(process, 'on').mockImplementation((event, handler) => {
@@ -68,8 +77,9 @@ test('shutdown stops cron and waits for active scheduled work before disconnecti
     mockScheduleCallbacks[0]();
     mockScheduleCallbacks[1]();
     mockScheduleCallbacks[2]();
+    mockScheduleCallbacks[3]();
     mockHandlers.SIGTERM();
-    expect(mockScheduleHandles.map(({ stop }) => stop)).toHaveLength(3);
+    expect(mockScheduleHandles.map(({ stop }) => stop)).toHaveLength(5);
     expect(mockScheduleHandles.every(({ stop }) => stop.mock.calls.length === 1)).toBe(true);
     expect(mockDisconnectDatabase).not.toHaveBeenCalled();
 
@@ -78,6 +88,7 @@ test('shutdown stops cron and waits for active scheduled work before disconnecti
     expect(mockDisconnectDatabase).not.toHaveBeenCalled();
 
     finishRecovery();
+    finishSubscriptionReconciliation();
     await mockHandlers.serverClose;
 
     expect(mockWaitForActiveEmailDispatches).toHaveBeenCalledTimes(1);

@@ -26,7 +26,7 @@ const mockPrisma = {
   withdrawal: { findUnique: jest.fn().mockResolvedValue(null) },
   subscriptionPlan: { findMany: jest.fn(), findFirst: jest.fn(), findUnique: jest.fn() },
   subscription: { findFirst: jest.fn(), findUnique: jest.fn(), create: jest.fn(), update: jest.fn(), updateMany: jest.fn() },
-  payment: { findFirst: jest.fn(), findUnique: jest.fn(), create: jest.fn(), update: jest.fn(), updateMany: jest.fn() },
+  payment: { findFirst: jest.fn(), findUnique: jest.fn(), findMany: jest.fn(), create: jest.fn(), update: jest.fn(), updateMany: jest.fn() },
   subscriptionEvent: { create: jest.fn() },
   user: { findUnique: jest.fn() },
   $transaction: jest.fn(async (callback) => callback(mockPrisma)),
@@ -48,7 +48,10 @@ let createdPayment = null;
 jest.unstable_mockModule('../src/config/database.js', () => ({ prisma: mockPrisma, checkDatabaseHealth: jest.fn() }));
 jest.unstable_mockModule('../src/services/paystack.service.js', () => mockPaystack);
 jest.unstable_mockModule('../src/services/flutterwave.service.js', () => ({
+  FLUTTERWAVE_CHECKOUT_SESSION_MS: 15 * 60 * 1000,
+  FLUTTERWAVE_CHECKOUT_SESSION_MINUTES: 15,
   FlutterwaveRequestError: class FlutterwaveRequestError extends Error {},
+  getFlutterwaveTransactionsByReference: jest.fn().mockResolvedValue({ transactions: [], totalPages: 1 }),
   getFlutterwaveBanks: jest.fn(),
   resolveFlutterwaveBankAccount: jest.fn(),
   initializeFlutterwavePayment: jest.fn(),
@@ -59,8 +62,13 @@ jest.unstable_mockModule('../src/services/flutterwave.service.js', () => ({
   isFlutterwaveConfigured: jest.fn(),
   normalizeFlutterwaveTransferStatus: jest.fn(),
 }));
-const { initializeFlutterwavePayment, verifyFlutterwaveTransaction } = await import('../src/services/flutterwave.service.js');
+const {
+  getFlutterwaveTransactionsByReference,
+  initializeFlutterwavePayment,
+  verifyFlutterwaveTransaction,
+} = await import('../src/services/flutterwave.service.js');
 const { initializePaystackPayment, verifyPaystackTransaction } = await import('../src/services/paystack.service.js');
+const { processPendingSeekerSubscriptionReconciliation } = await import('../src/services/seekerSubscription.service.js');
 const { default: app } = await import('../src/app.js');
 
 const seekerId = '11111111-1111-4111-8111-111111111111';
@@ -158,9 +166,22 @@ beforeEach(() => {
     return createdPayment;
   });
   mockPrisma.payment.findFirst.mockResolvedValue({ ...paymentRecord, status: 'PENDING', metadata: { planId, checkoutUrl: 'https://checkout.test' } });
-  mockPrisma.payment.findUnique.mockResolvedValue({ ...paymentRecord, status: 'PENDING', metadata: { planId, checkoutUrl: 'https://checkout.test' } });
-  mockPrisma.payment.update.mockImplementation(async ({ data }) => ({ ...(createdPayment ?? paymentRecord), ...data, id: 'payment-1' }));
-  mockPrisma.payment.updateMany.mockResolvedValue({ count: 1 });
+  mockPrisma.payment.findUnique.mockImplementation(async ({ where }) => (
+    createdPayment && where?.id === createdPayment.id
+      ? createdPayment
+      : { ...paymentRecord, status: 'PENDING', metadata: { planId, checkoutUrl: 'https://checkout.test' } }
+  ));
+  mockPrisma.payment.findMany.mockResolvedValue([]);
+  mockPrisma.payment.update.mockImplementation(async ({ data }) => {
+    createdPayment = { ...(createdPayment ?? paymentRecord), ...data, id: 'payment-1' };
+    return createdPayment;
+  });
+  mockPrisma.payment.updateMany.mockImplementation(async ({ where, data }) => {
+    if (createdPayment && where?.id === createdPayment.id) {
+      createdPayment = { ...createdPayment, ...data };
+    }
+    return { count: 1 };
+  });
   mockPrisma.subscription.update.mockImplementation(async ({ data }) => ({ id: 'sub-1', userId: seekerId, planId, status: data.status ?? 'ACTIVE', priceSnapshot: '49.00', currencySnapshot: 'NGN', billingIntervalSnapshot: 'MONTHLY', createdAt: new Date(), updatedAt: new Date(), plan: subscriptionPlan }));
   mockPrisma.subscription.updateMany.mockImplementation(async ({ data }) => {
     mockPrisma.subscription.findUnique.mockResolvedValue({ id: 'sub-1', userId: seekerId, planId, status: data.status, priceSnapshot: '49.00', currencySnapshot: 'NGN', billingIntervalSnapshot: 'MONTHLY', startDate: data.startDate, endDate: data.endDate, createdAt: new Date(), updatedAt: new Date(), plan: subscriptionPlan, payments: [{ ...paymentRecord, status: 'SUCCESSFUL' }] });
@@ -168,6 +189,7 @@ beforeEach(() => {
   });
   mockPrisma.subscriptionEvent.create.mockResolvedValue({ id: 'event-1' });
   initializeFlutterwavePayment.mockResolvedValue({ checkoutUrl: 'https://checkout.test', providerReference: paymentProviderRef });
+  getFlutterwaveTransactionsByReference.mockResolvedValue({ transactions: [], totalPages: 1 });
   initializePaystackPayment.mockResolvedValue({ checkoutUrl: 'https://checkout.paystack.test', providerReference: paymentProviderRef });
   verifyFlutterwaveTransaction.mockResolvedValue({ id: 123, tx_ref: paymentProviderRef, amount: 49, currency: 'NGN', status: 'successful' });
   verifyPaystackTransaction.mockResolvedValue({ id: 123, reference: paymentProviderRef, amount: 4900, currency: 'NGN', status: 'success' });
@@ -206,7 +228,7 @@ test('USD subscription checkout uses Flutterwave and a persisted USD payment int
   expect(initializePaystackPayment).not.toHaveBeenCalled();
 });
 
-test('authenticated seeker can cancel their own pending subscription checkout', async () => {
+test('authenticated seeker can request cancellation without prematurely terminating the subscription', async () => {
   const pending = pendingPayment();
   mockPrisma.payment.findFirst.mockResolvedValue(pending);
 
@@ -216,7 +238,7 @@ test('authenticated seeker can cancel their own pending subscription checkout', 
     .send({ providerReference: paymentProviderRef });
 
   expect(response.status).toBe(200);
-  expect(response.body).toMatchObject({ success: true, data: { status: 'CANCELLED' } });
+  expect(response.body).toMatchObject({ success: true, data: { status: 'PROCESSING', cancellationRequested: true } });
   expect(mockPrisma.payment.findFirst).toHaveBeenCalledWith(expect.objectContaining({
     where: {
       userId: seekerId,
@@ -225,33 +247,15 @@ test('authenticated seeker can cancel their own pending subscription checkout', 
       provider: { in: ['FLUTTERWAVE', 'PAYSTACK'] },
     },
   }));
-  expect(mockPrisma.subscription.updateMany).toHaveBeenCalledWith({
-    where: { id: 'sub-1', userId: seekerId, status: 'PENDING' },
+  expect(mockPrisma.subscription.updateMany).not.toHaveBeenCalled();
+  expect(mockPrisma.payment.updateMany).toHaveBeenCalledWith(expect.objectContaining({
+    where: expect.objectContaining({ id: 'payment-1', status: 'PENDING' }),
     data: expect.objectContaining({
-      status: 'CANCELLED',
-      cancelledAt: expect.any(Date),
-      cancellationReason: 'USER_CANCELLED_CHECKOUT',
-    }),
-  });
-  expect(mockPrisma.payment.updateMany).toHaveBeenCalledWith({
-    where: {
-      id: 'payment-1',
-      userId: seekerId,
-      subscriptionId: 'sub-1',
-      providerReference: paymentProviderRef,
-      paymentType: 'SUBSCRIPTION',
-      provider: 'FLUTTERWAVE',
-      status: 'PENDING',
-    },
-    data: { status: 'CANCELLED' },
-  });
-  expect(mockPrisma.subscriptionEvent.create).toHaveBeenCalledWith(expect.objectContaining({
-    data: expect.objectContaining({
-      subscriptionId: 'sub-1',
-      eventType: 'CANCELLED',
-      providerReference: paymentProviderRef,
+      status: 'PROCESSING',
+      metadata: expect.objectContaining({ cancellationProviderReconciliationPending: true }),
     }),
   }));
+  expect(mockPrisma.subscriptionEvent.create).not.toHaveBeenCalled();
 });
 
 test('seeker cannot cancel another user payment and client ownership fields are rejected', async () => {
@@ -308,14 +312,14 @@ test('already cancelled checkout cancellation is idempotent and does not record 
   expect(mockPrisma.subscriptionEvent.create).not.toHaveBeenCalled();
 });
 
-test('concurrent repeat cancellation returns the already-cancelled state without another event', async () => {
-  mockPrisma.payment.findFirst
-    .mockResolvedValueOnce(pendingPayment())
-    .mockResolvedValueOnce(pendingPayment({
-      status: 'CANCELLED',
-      subscription: { ...pendingPayment().subscription, status: 'CANCELLED' },
-    }));
-  mockPrisma.subscription.updateMany.mockResolvedValue({ count: 0 });
+test('an existing cancellation request remains processing and blocks a second request', async () => {
+  mockPrisma.payment.findFirst.mockResolvedValue(pendingPayment({
+    status: 'PROCESSING',
+    metadata: {
+      ...pendingPayment().metadata,
+      cancellationProviderReconciliationPending: true,
+    },
+  }));
 
   const response = await request(app)
     .post('/api/seeker/subscriptions/payment/cancel')
@@ -323,23 +327,9 @@ test('concurrent repeat cancellation returns the already-cancelled state without
     .send({ providerReference: paymentProviderRef });
 
   expect(response.status).toBe(200);
-  expect(response.body.data.status).toBe('CANCELLED');
-  expect(mockPrisma.payment.updateMany).not.toHaveBeenCalled();
-  expect(mockPrisma.subscriptionEvent.create).not.toHaveBeenCalled();
-});
-
-test('cancellation that loses the activation race cannot change payment state', async () => {
-  mockPrisma.payment.findFirst.mockResolvedValue(pendingPayment());
-  mockPrisma.subscription.updateMany.mockResolvedValue({ count: 0 });
-
-  const response = await request(app)
-    .post('/api/seeker/subscriptions/payment/cancel')
-    .set('Authorization', `Bearer ${token('SEEKER', seekerId)}`)
-    .send({ providerReference: paymentProviderRef });
-
-  expect(response.status).toBe(409);
-  expect(mockPrisma.payment.updateMany).not.toHaveBeenCalled();
-  expect(mockPrisma.subscriptionEvent.create).not.toHaveBeenCalled();
+  expect(response.body.data).toMatchObject({ status: 'PROCESSING', cancellationRequested: true });
+  expect(mockPrisma.payment.updateMany).toHaveBeenCalled();
+  expect(mockPrisma.subscription.updateMany).not.toHaveBeenCalled();
 });
 
 test('unknown plan is rejected before payment initialization', async () => {
@@ -387,9 +377,53 @@ test('new subscription checkout uses Flutterwave and the trusted database price'
   expect(initializePaystackPayment).not.toHaveBeenCalled();
   expect(mockPrisma.payment.updateMany).toHaveBeenCalledWith(expect.objectContaining({
     where: { id: 'payment-1', status: 'PENDING' },
-    data: { status: 'PROCESSING' },
+    data: expect.objectContaining({
+      status: 'PROCESSING',
+      metadata: expect.objectContaining({
+        checkoutInitializationStartedAt: expect.any(String),
+        checkoutExpiresAt: expect.any(String),
+      }),
+    }),
   }));
   expect(transactionActive).toBe(false);
+});
+
+test('checkout initialization does not overwrite a payment confirmed by a webhook while Flutterwave responds', async () => {
+  mockPrisma.payment.findFirst.mockResolvedValue(null);
+  initializeFlutterwavePayment.mockImplementation(async () => {
+    createdPayment = {
+      ...createdPayment,
+      status: 'SUCCESSFUL',
+      transactionId: '123',
+      metadata: { ...createdPayment.metadata, providerStatus: 'successful' },
+    };
+    mockPrisma.subscription.findUnique.mockResolvedValue({
+      id: 'sub-1',
+      userId: seekerId,
+      planId,
+      status: 'ACTIVE',
+      priceSnapshot: '49.00',
+      currencySnapshot: 'NGN',
+      billingIntervalSnapshot: 'MONTHLY',
+      startDate: new Date(),
+      endDate: new Date(Date.now() + 30 * 24 * 60 * 60 * 1000),
+      createdAt: new Date(),
+      updatedAt: new Date(),
+      plan: subscriptionPlan,
+    });
+    return { checkoutUrl: 'https://checkout.test', providerReference: paymentProviderRef };
+  });
+
+  const response = await request(app)
+    .post('/api/seeker/subscriptions/checkout')
+    .set('Authorization', `Bearer ${token('SEEKER', seekerId)}`)
+    .send({ planId });
+
+  expect(response.status).toBe(200);
+  expect(response.body.data.checkoutUrl).toBeNull();
+  expect(response.body.data.payment.status).toBe('SUCCESSFUL');
+  expect(response.body.data.subscription.status).toBe('ACTIVE');
+  expect(mockPrisma.payment.update).not.toHaveBeenCalled();
 });
 
 test('definitive Flutterwave initialization failure marks the pending intent failed without activating access', async () => {
@@ -465,6 +499,22 @@ test('checkout uses the supplied idempotency key to reuse one same-user same-pla
   expect(initializePaystackPayment).not.toHaveBeenCalled();
 });
 
+test('new subscription checkout is blocked while an earlier payment may still succeed', async () => {
+  mockPrisma.payment.findFirst.mockResolvedValue(null);
+  mockPrisma.payment.findMany.mockResolvedValue([{ id: 'previous-payment' }]);
+
+  const response = await request(app)
+    .post('/api/seeker/subscriptions/checkout')
+    .set('Authorization', `Bearer ${token('SEEKER', seekerId)}`)
+    .send({ planId, idempotencyKey: 'fresh-attempt-key' });
+
+  expect(response.status).toBe(409);
+  expect(response.body.message).toMatch(/still being confirmed or reviewed/i);
+  expect(mockPrisma.subscription.create).not.toHaveBeenCalled();
+  expect(mockPrisma.payment.create).not.toHaveBeenCalled();
+  expect(initializeFlutterwavePayment).not.toHaveBeenCalled();
+});
+
 test('idempotency key cannot be reused by another user or for a different plan', async () => {
   const idempotencyKey = 'checkout-attempt-owner';
   const existingPayment = {
@@ -494,6 +544,29 @@ test('idempotency key cannot be reused by another user or for a different plan',
   expect(otherPlanResponse.status).toBe(409);
   expect(mockPrisma.payment.create).not.toHaveBeenCalled();
   expect(initializeFlutterwavePayment).not.toHaveBeenCalled();
+});
+
+test('scheduled subscription reconciliation selects bounded pending and terminal Flutterwave attempts', async () => {
+  const result = await processPendingSeekerSubscriptionReconciliation({ batchSize: 3, now: new Date() });
+
+  expect(result).toEqual({ processed: 0, pending: 0, terminal: 0 });
+  expect(mockPrisma.payment.findMany).toHaveBeenCalledTimes(2);
+  expect(mockPrisma.payment.findMany).toHaveBeenNthCalledWith(1, expect.objectContaining({
+    where: expect.objectContaining({
+      paymentType: 'SUBSCRIPTION',
+      provider: 'FLUTTERWAVE',
+      status: { in: ['PENDING', 'PROCESSING'] },
+    }),
+    take: 3,
+  }));
+  expect(mockPrisma.payment.findMany).toHaveBeenNthCalledWith(2, expect.objectContaining({
+    where: expect.objectContaining({
+      paymentType: 'SUBSCRIPTION',
+      provider: 'FLUTTERWAVE',
+      status: { in: ['FAILED', 'CANCELLED'] },
+    }),
+    take: 3,
+  }));
 });
 
 test('successful payment verification activates subscription and records event', async () => {
@@ -698,6 +771,140 @@ test('reference-only callback remains pending when Flutterwave transaction ID is
   }));
 });
 
+test('expired Flutterwave checkout is reconciled by reference and stays processing when no transaction is found', async () => {
+  const pending = pendingPayment({
+    createdAt: new Date(Date.now() - 20 * 60 * 1000),
+    metadata: {
+      ...pendingPayment().metadata,
+      checkoutUrl: 'https://checkout.test',
+      checkoutInitializationStartedAt: new Date(Date.now() - 20 * 60 * 1000).toISOString(),
+      checkoutExpiresAt: new Date(Date.now() - 5 * 60 * 1000).toISOString(),
+    },
+  });
+  let status = 'PENDING';
+  let metadata = pending.metadata;
+  mockPrisma.payment.findFirst.mockResolvedValue(pending);
+  mockPrisma.payment.findUnique.mockImplementation(async () => ({ ...pending, status, metadata }));
+  mockPrisma.payment.updateMany.mockImplementation(async ({ data }) => {
+    status = data.status;
+    metadata = data.metadata;
+    return { count: 1 };
+  });
+  getFlutterwaveTransactionsByReference.mockResolvedValue({ transactions: [], totalPages: 1 });
+
+  const response = await request(app)
+    .post('/api/seeker/subscriptions/verify')
+    .set('Authorization', `Bearer ${token('SEEKER', seekerId)}`)
+    .send({ providerReference: paymentProviderRef, returnFailureState: true });
+
+  expect(response.status).toBe(200);
+  expect(response.body.data).toMatchObject({
+    pending: true,
+    payment: { status: 'PROCESSING', checkoutSessionExpiredAt: expect.any(String) },
+  });
+  expect(getFlutterwaveTransactionsByReference).toHaveBeenCalledWith(expect.objectContaining({
+    txRef: paymentProviderRef,
+    page: 1,
+  }));
+  expect(mockPrisma.subscription.updateMany).not.toHaveBeenCalled();
+});
+
+test('reference reconciliation verifies all matching transactions and selects the successful one', async () => {
+  const pending = pendingPayment({
+    createdAt: new Date(Date.now() - 20 * 60 * 1000),
+    metadata: {
+      ...pendingPayment().metadata,
+      checkoutUrl: 'https://checkout.test',
+      checkoutInitializationStartedAt: new Date(Date.now() - 20 * 60 * 1000).toISOString(),
+      checkoutExpiresAt: new Date(Date.now() - 5 * 60 * 1000).toISOString(),
+    },
+  });
+  let currentPayment = pending;
+  mockPrisma.payment.findFirst.mockResolvedValue(pending);
+  mockPrisma.payment.findUnique.mockImplementation(async () => currentPayment);
+  mockPrisma.payment.update.mockImplementation(async ({ data }) => {
+    currentPayment = { ...currentPayment, ...data };
+    return currentPayment;
+  });
+  getFlutterwaveTransactionsByReference.mockResolvedValue({
+    transactions: [
+      { id: 124, tx_ref: paymentProviderRef },
+      { id: 123, tx_ref: paymentProviderRef },
+    ],
+    totalPages: 1,
+  });
+  verifyFlutterwaveTransaction.mockImplementation(async (id) => ({
+    id: Number(id),
+    tx_ref: paymentProviderRef,
+    amount: 49,
+    currency: 'NGN',
+    status: String(id) === '124' ? 'pending' : 'successful',
+  }));
+
+  const response = await request(app)
+    .post('/api/seeker/subscriptions/verify')
+    .set('Authorization', `Bearer ${token('SEEKER', seekerId)}`)
+    .send({ providerReference: paymentProviderRef, returnFailureState: true });
+
+  expect(response.status).toBe(200);
+  expect(response.body.data).toMatchObject({
+    payment: { status: 'SUCCESSFUL', transactionId: '123' },
+    subscription: { status: 'ACTIVE' },
+  });
+  expect(verifyFlutterwaveTransaction).toHaveBeenNthCalledWith(3, '123');
+});
+
+test('multiple successful reference matches activate once and flag additional charges for review', async () => {
+  const pending = pendingPayment({
+    createdAt: new Date(Date.now() - 20 * 60 * 1000),
+    metadata: {
+      ...pendingPayment().metadata,
+      checkoutUrl: 'https://checkout.test',
+      checkoutInitializationStartedAt: new Date(Date.now() - 20 * 60 * 1000).toISOString(),
+      checkoutExpiresAt: new Date(Date.now() - 5 * 60 * 1000).toISOString(),
+    },
+  });
+  let currentPayment = pending;
+  mockPrisma.payment.findFirst.mockResolvedValue(pending);
+  mockPrisma.payment.findUnique.mockImplementation(async () => currentPayment);
+  mockPrisma.payment.update.mockImplementation(async ({ data }) => {
+    currentPayment = { ...currentPayment, ...data };
+    return currentPayment;
+  });
+  getFlutterwaveTransactionsByReference.mockResolvedValue({
+    transactions: [
+      { id: 123, tx_ref: paymentProviderRef },
+      { id: 124, tx_ref: paymentProviderRef },
+    ],
+    totalPages: 1,
+  });
+  verifyFlutterwaveTransaction.mockImplementation(async (id) => ({
+    id: Number(id),
+    tx_ref: paymentProviderRef,
+    amount: 49,
+    currency: 'NGN',
+    status: 'successful',
+  }));
+
+  const response = await request(app)
+    .post('/api/seeker/subscriptions/verify')
+    .set('Authorization', `Bearer ${token('SEEKER', seekerId)}`)
+    .send({ providerReference: paymentProviderRef, returnFailureState: true });
+
+  expect(response.status).toBe(200);
+  expect(response.body.data).toMatchObject({
+    manualReviewRequired: true,
+    payment: {
+      status: 'SUCCESSFUL',
+      manualReviewRequired: true,
+    },
+    subscription: { status: 'ACTIVE' },
+  });
+  expect(currentPayment.metadata.manualReviewReason).toBe('MULTIPLE_PROVIDER_SUCCESSES');
+  expect(currentPayment.metadata.additionalProviderTransactionIds).toEqual(['124']);
+  expect(mockPrisma.subscription.updateMany).toHaveBeenCalledTimes(1);
+});
+
 test('verified cancelled payment returns a safe cancellation state without activating', async () => {
   mockPrisma.payment.findFirst.mockResolvedValue(pendingPayment());
   verifyFlutterwaveTransaction.mockResolvedValue({
@@ -714,10 +921,11 @@ test('verified cancelled payment returns a safe cancellation state without activ
     .send({ providerReference: paymentProviderRef, transactionId: '123', returnFailureState: true });
 
   expect(response.status).toBe(200);
-  expect(response.body.data.failed).toBe(true);
+  expect(response.body.data.cancelled).toBe(true);
+  expect(response.body.data.failed).toBeUndefined();
   expect(response.body.data.failureType).toBe('cancelled');
-  expect(response.body.data.payment.status).toBe('FAILED');
-  expect(response.body.data.subscription.status).toBe('FAILED');
+  expect(response.body.data.payment.status).toBe('CANCELLED');
+  expect(response.body.data.subscription.status).toBe('CANCELLED');
   expect(mockPrisma.subscription.updateMany).not.toHaveBeenCalledWith(expect.objectContaining({
     data: expect.objectContaining({ status: 'ACTIVE' }),
   }));

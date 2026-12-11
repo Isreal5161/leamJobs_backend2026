@@ -2,7 +2,12 @@ import crypto from 'node:crypto';
 import { Prisma } from '@prisma/client';
 import { prisma } from '../config/database.js';
 import { env } from '../config/env.js';
-import { initializeFlutterwavePayment, verifyFlutterwaveTransaction } from './flutterwave.service.js';
+import {
+  FLUTTERWAVE_CHECKOUT_SESSION_MS,
+  getFlutterwaveTransactionsByReference,
+  initializeFlutterwavePayment,
+  verifyFlutterwaveTransaction,
+} from './flutterwave.service.js';
 import { initializePaystackPayment, verifyPaystackTransaction } from './paystack.service.js';
 import { recordSubscriptionEvent } from './subscriptionFoundation.service.js';
 import { addBillingInterval, getEffectiveSubscriptionStatus, reconcileExpiredSubscriptionsForUser } from './subscriptionLifecycle.service.js';
@@ -81,6 +86,13 @@ const serializePayment = (payment) => ({
   verifiedAt: payment.verifiedAt,
   createdAt: payment.createdAt,
   checkoutUrl: payment.metadata?.checkoutUrl ?? null,
+  checkoutExpiresAt: payment.metadata?.checkoutExpiresAt
+    ?? (payment.provider === 'FLUTTERWAVE' && payment.createdAt instanceof Date
+      ? new Date(payment.createdAt.getTime() + FLUTTERWAVE_CHECKOUT_SESSION_MS).toISOString()
+      : null),
+  cancellationRequested: payment.metadata?.cancellationProviderReconciliationPending === true,
+  checkoutSessionExpiredAt: payment.metadata?.checkoutSessionExpiredAt ?? null,
+  manualReviewRequired: payment.metadata?.manualReviewRequired === true,
 });
 
 const serializeSubscription = (subscription) => ({
@@ -115,6 +127,95 @@ const serializeSubscription = (subscription) => ({
     entitlements: (subscription.plan.entitlements ?? []).map(({ entitlement }) => entitlement.key),
   } : null,
   payments: (subscription.payments ?? []).map(serializePayment),
+});
+
+const isFlutterwaveCheckoutExpired = (payment, now = new Date()) => {
+  if (payment.provider !== 'FLUTTERWAVE') return false;
+  const expiresAt = Date.parse(payment.metadata?.checkoutExpiresAt)
+    || (payment.createdAt instanceof Date
+      ? payment.createdAt.getTime() + FLUTTERWAVE_CHECKOUT_SESSION_MS
+      : Number.POSITIVE_INFINITY);
+  return expiresAt <= now.getTime();
+};
+
+const getFlutterwaveTransactionsForSubscriptionPayment = async (payment, now = new Date()) => {
+  const initializationStartedAt = Date.parse(payment.metadata?.checkoutInitializationStartedAt);
+  const createdAt = Number.isFinite(initializationStartedAt)
+    ? new Date(initializationStartedAt)
+    : payment.createdAt instanceof Date
+      ? payment.createdAt
+    : new Date(payment.metadata?.checkoutInitializationStartedAt ?? now);
+  const from = createdAt.toISOString().slice(0, 10);
+  const to = now.toISOString().slice(0, 10);
+  const matched = [];
+  let page = 1;
+  let totalPages = 1;
+  do {
+    const result = await getFlutterwaveTransactionsByReference({
+      txRef: payment.providerReference,
+      from,
+      to,
+      page,
+    });
+    if (!Array.isArray(result.transactions) || !Number.isInteger(result.totalPages) || result.totalPages < 1) {
+      throw new SeekerSubscriptionError('Flutterwave returned an incomplete transaction list', 422);
+    }
+    matched.push(...result.transactions.filter((item) => (
+      String(item?.tx_ref ?? item?.reference ?? '') === payment.providerReference
+    )));
+    totalPages = result.totalPages;
+    page += 1;
+  } while (page <= totalPages && page <= 10);
+  if (totalPages > 10 || matched.length > 10) {
+    throw new SeekerSubscriptionError('Flutterwave returned too many transactions for this payment reference', 422);
+  }
+  const transactionIds = [...new Set(matched.map((item) => String(item?.id ?? '')).filter((id) => /^\d+$/.test(id)))];
+  if (matched.length && transactionIds.length !== matched.length) {
+    throw new SeekerSubscriptionError('Flutterwave returned an incomplete transaction record', 422);
+  }
+  return transactionIds;
+};
+
+const recordAdditionalFlutterwaveSubscriptionSuccesses = async ({
+  paymentId,
+  primaryTransactionId,
+  additionalTransactionIds,
+}) => prisma.$transaction(async (transaction) => {
+  await transaction.$queryRaw`
+    SELECT "id"
+    FROM "Payment"
+    WHERE "id" = ${paymentId}
+    FOR UPDATE
+  `;
+  const current = await transaction.payment.findUnique({ where: { id: paymentId }, select: paymentSelect });
+  if (!current
+    || current.status !== 'SUCCESSFUL'
+    || current.transactionId !== primaryTransactionId) return current;
+  const existingReasons = [
+    ...(Array.isArray(current.metadata?.manualReviewReasons)
+      ? current.metadata.manualReviewReasons.filter((reason) => typeof reason === 'string')
+      : []),
+    ...(typeof current.metadata?.manualReviewReason === 'string'
+      ? [current.metadata.manualReviewReason]
+      : []),
+  ];
+  const metadata = {
+    ...(current.metadata ?? {}),
+    manualReviewRequired: true,
+    manualReviewReason: 'MULTIPLE_PROVIDER_SUCCESSES',
+    manualReviewReasons: [...new Set([...existingReasons, 'MULTIPLE_PROVIDER_SUCCESSES'])],
+    additionalProviderTransactionIds: [...new Set([
+      ...(Array.isArray(current.metadata?.additionalProviderTransactionIds)
+        ? current.metadata.additionalProviderTransactionIds.filter((id) => typeof id === 'string' && /^\d+$/.test(id))
+        : []),
+      ...additionalTransactionIds.filter((id) => /^\d+$/.test(id)),
+    ])],
+  };
+  return transaction.payment.update({
+    where: { id: paymentId },
+    data: { metadata },
+    select: paymentSelect,
+  });
 });
 
 const ensureSeekerPlan = async (planId) => {
@@ -238,6 +339,12 @@ export const initializeSeekerSubscriptionCheckout = async ({ userId, planId, ide
 
   try {
     intent = await prisma.$transaction(async (transaction) => {
+      await transaction.$queryRaw`
+        SELECT "id"
+        FROM "User"
+        WHERE "id" = ${userId}
+        FOR UPDATE
+      `;
       const priorPayment = await transaction.payment.findFirst({
         where: { idempotencyKey: pendingKey },
         select: priorPaymentSelect,
@@ -256,6 +363,27 @@ export const initializeSeekerSubscriptionCheckout = async ({ userId, planId, ide
       const activeNow = await getCurrentActiveSubscription(userId, transaction);
       if (activeNow) {
         throw new SeekerSubscriptionError('You already have an active subscription', 409);
+      }
+      const unresolvedPayments = await transaction.payment.findMany({
+        where: {
+          userId,
+          paymentType: 'SUBSCRIPTION',
+          OR: [
+            { status: { in: ['PENDING', 'PROCESSING'] } },
+            {
+              status: 'SUCCESSFUL',
+              metadata: { path: ['manualReviewRequired'], equals: true },
+            },
+          ],
+        },
+        select: { id: true },
+        take: 1,
+      });
+      if (unresolvedPayments.length) {
+        throw new SeekerSubscriptionError(
+          'A previous subscription payment is still being confirmed or reviewed. Check its status before starting another checkout.',
+          409,
+        );
       }
 
       const subscription = await transaction.subscription.create({
@@ -317,9 +445,23 @@ export const initializeSeekerSubscriptionCheckout = async ({ userId, planId, ide
     if (payment.metadata?.checkoutUrl) return responseForExisting();
   }
 
+  const checkoutInitializationStartedAt = new Date();
+  const checkoutExpiresAt = new Date(checkoutInitializationStartedAt.getTime() + FLUTTERWAVE_CHECKOUT_SESSION_MS);
+  const checkoutInitializationMetadata = payment.provider === 'FLUTTERWAVE'
+    ? {
+      ...(payment.metadata ?? {}),
+      checkoutInitializationStartedAt: checkoutInitializationStartedAt.toISOString(),
+      checkoutExpiresAt: checkoutExpiresAt.toISOString(),
+    }
+    : payment.metadata;
   const claimed = await prisma.payment.updateMany({
     where: { id: payment.id, status: 'PENDING' },
-    data: { status: 'PROCESSING' },
+    data: {
+      status: 'PROCESSING',
+      ...(payment.provider === 'FLUTTERWAVE'
+        ? { metadata: checkoutInitializationMetadata }
+        : {}),
+    },
   });
   if (claimed.count !== 1) {
     const current = await prisma.payment.findUnique({ where: { id: payment.id }, select: priorPaymentSelect });
@@ -353,25 +495,56 @@ export const initializeSeekerSubscriptionCheckout = async ({ userId, planId, ide
       });
     }
 
-    const updatedPayment = await prisma.payment.update({
-      where: { id: payment.id },
-      data: {
-        status: 'PENDING',
-        metadata: { ...(payment.metadata ?? {}), checkoutUrl: checkout.checkoutUrl, providerReference: payment.providerReference, providerStatus: 'initialized' },
-      },
-      select: paymentSelect,
+    const updatedPayment = await prisma.$transaction(async (transaction) => {
+      await transaction.$queryRaw`
+        SELECT "id"
+        FROM "Payment"
+        WHERE "id" = ${payment.id}
+        FOR UPDATE
+      `;
+      const current = await transaction.payment.findUnique({ where: { id: payment.id }, select: paymentSelect });
+      if (!current) throw new SeekerSubscriptionError('Subscription payment record not found', 404);
+      if (current.status !== 'PROCESSING'
+        || current.metadata?.cancellationProviderReconciliationPending === true) return current;
+      return transaction.payment.update({
+        where: { id: payment.id },
+        data: {
+          status: 'PENDING',
+          metadata: {
+            ...(current.metadata ?? {}),
+            checkoutUrl: checkout.checkoutUrl,
+            providerReference: current.providerReference,
+            providerStatus: 'initialized',
+            ...(current.provider === 'FLUTTERWAVE'
+              ? {
+                checkoutInitializedAt: checkoutInitializationStartedAt.toISOString(),
+                checkoutExpiresAt: checkoutExpiresAt.toISOString(),
+              }
+              : {}),
+          },
+        },
+        select: paymentSelect,
+      });
     });
     const updatedSubscription = await prisma.subscription.findUnique({ where: { id: subscription.id }, select: subscriptionSelect });
+    const checkoutUrl = updatedPayment.status === 'PENDING'
+      && updatedPayment.metadata?.cancellationProviderReconciliationPending !== true
+      ? updatedPayment.metadata?.checkoutUrl ?? null
+      : null;
 
     return {
       alreadyInitialized: false,
-      checkoutUrl: checkout.checkoutUrl,
+      checkoutUrl,
       payment: serializePayment(updatedPayment),
       subscription: updatedSubscription ? serializeSubscription({ ...updatedSubscription, payments: [updatedPayment] }) : null,
     };
   } catch (error) {
     if (error?.outcomeUnknown) {
-      return responseForExisting({ ...payment, status: 'PROCESSING' }, subscription);
+      return responseForExisting({
+        ...payment,
+        status: 'PROCESSING',
+        ...(payment.provider === 'FLUTTERWAVE' ? { metadata: checkoutInitializationMetadata } : {}),
+      }, subscription);
     }
     await prisma.$transaction(async (transaction) => {
       const failed = await transaction.payment.updateMany({
@@ -387,99 +560,62 @@ export const initializeSeekerSubscriptionCheckout = async ({ userId, planId, ide
   }
 };
 
-export const cancelSeekerSubscriptionPayment = async ({ userId, providerReference }) => {
-  const result = await prisma.$transaction(async (transaction) => {
-    const paymentWhere = {
-      userId,
-      providerReference,
-      paymentType: 'SUBSCRIPTION',
-      provider: { in: ['FLUTTERWAVE', 'PAYSTACK'] },
-    };
-    const paymentSelectForCancellation = {
-      id: true,
-      userId: true,
-      subscriptionId: true,
-      providerReference: true,
-      status: true,
-      paymentType: true,
-      provider: true,
-      subscription: { select: { id: true, userId: true, status: true } },
-    };
-    const readPayment = () => transaction.payment.findFirst({
-      where: paymentWhere,
-      select: paymentSelectForCancellation,
-    });
-    const payment = await readPayment();
-
-    if (!payment) {
-      throw new SeekerSubscriptionError('Subscription payment record not found', 404);
-    }
-    if (!payment.subscription
-      || payment.subscriptionId !== payment.subscription.id
-      || payment.userId !== userId
-      || payment.subscription.userId !== userId) {
-      console.warn('Subscription payment cancellation binding mismatch', { paymentId: payment.id, reason: 'user_subscription_binding' });
-      throw new SeekerSubscriptionError('This payment is not linked to your subscription', 409);
-    }
-
-    if (payment.status === 'CANCELLED' && payment.subscription.status === 'CANCELLED') {
-      return { status: 'CANCELLED' };
-    }
-    if (payment.status === 'SUCCESSFUL' || payment.subscription.status === 'ACTIVE') {
-      throw new SeekerSubscriptionError('This payment can no longer be cancelled', 409);
-    }
-    if (payment.status !== 'PENDING' || payment.subscription.status !== 'PENDING') {
-      throw new SeekerSubscriptionError('This payment is no longer awaiting cancellation', 409);
-    }
-
-    const cancelledAt = new Date();
-    const subscriptionUpdate = await transaction.subscription.updateMany({
-      where: { id: payment.subscriptionId, userId, status: 'PENDING' },
-      data: {
-        status: 'CANCELLED',
-        cancelledAt,
-        cancellationReason: 'USER_CANCELLED_CHECKOUT',
-      },
-    });
-    if (subscriptionUpdate.count !== 1) {
-      const current = await readPayment();
-      if (current?.status === 'CANCELLED' && current.subscription?.status === 'CANCELLED') {
-        return { status: 'CANCELLED' };
-      }
-      throw new SeekerSubscriptionError('This payment can no longer be cancelled', 409);
-    }
-
-    const paymentUpdate = await transaction.payment.updateMany({
-      where: {
-        id: payment.id,
-        userId,
-        subscriptionId: payment.subscriptionId,
-        providerReference,
-        paymentType: 'SUBSCRIPTION',
-        provider: payment.provider,
-        status: 'PENDING',
-      },
-      data: { status: 'CANCELLED' },
-    });
-    if (paymentUpdate.count !== 1) {
-      const current = await readPayment();
-      if (current?.status === 'CANCELLED' && current.subscription?.status === 'CANCELLED') {
-        return { status: 'CANCELLED' };
-      }
-      throw new SeekerSubscriptionError('This payment can no longer be cancelled', 409);
-    }
-
-    await recordSubscriptionEvent({
-      subscriptionId: payment.subscriptionId,
-      eventType: 'CANCELLED',
-      providerReference,
-      metadata: { paymentId: payment.id, reason: 'USER_CANCELLED_CHECKOUT' },
-    }, transaction);
-
-    return { status: 'CANCELLED' };
+export const cancelSeekerSubscriptionPayment = async ({ userId, providerReference, transactionId }) => {
+  const payment = await prisma.payment.findFirst({
+    where: { userId, providerReference, paymentType: 'SUBSCRIPTION', provider: { in: ['FLUTTERWAVE', 'PAYSTACK'] } },
+    select: { ...paymentSelect, subscription: { select: subscriptionSelect } },
   });
+  if (!payment) throw new SeekerSubscriptionError('Subscription payment record not found', 404);
+  if (!payment.subscription
+    || payment.subscriptionId !== payment.subscription.id
+    || payment.userId !== userId
+    || payment.subscription.userId !== userId) {
+    console.warn('Subscription payment cancellation binding mismatch', { paymentId: payment.id, reason: 'user_subscription_binding' });
+    throw new SeekerSubscriptionError('This payment is not linked to your subscription', 409);
+  }
+  if (payment.status === 'SUCCESSFUL' || payment.subscription.status === 'ACTIVE') {
+    throw new SeekerSubscriptionError('This payment can no longer be cancelled', 409);
+  }
+  if (['FAILED', 'CANCELLED'].includes(payment.status)) {
+    return { status: payment.status };
+  }
+  if (!['PENDING', 'PROCESSING'].includes(payment.status) || payment.subscription.status !== 'PENDING') {
+    throw new SeekerSubscriptionError('This payment is no longer awaiting cancellation', 409);
+  }
 
-  return result;
+  const resolvedTransactionId = transactionId ?? payment.transactionId;
+  const verification = await verifySeekerSubscriptionPayment({
+    userId,
+    providerReference,
+    transactionId: resolvedTransactionId ?? undefined,
+    returnFailureState: true,
+  });
+  if (verification.payment.status !== 'PENDING' && verification.payment.status !== 'PROCESSING') {
+    return { status: verification.payment.status, cancellationRequested: false };
+  }
+
+  const currentPayment = await prisma.payment.findUnique({ where: { id: payment.id }, select: paymentSelect });
+  if (!currentPayment) throw new SeekerSubscriptionError('Subscription payment record not found', 404);
+  if (!['PENDING', 'PROCESSING'].includes(currentPayment.status)) {
+    return { status: currentPayment.status, cancellationRequested: false };
+  }
+  const updated = await prisma.payment.updateMany({
+    where: { id: payment.id, userId, subscriptionId: payment.subscriptionId, status: currentPayment.status },
+    data: {
+      status: 'PROCESSING',
+      metadata: {
+        ...(currentPayment.metadata ?? {}),
+        cancellationRequestedAt: new Date().toISOString(),
+        cancellationProviderReconciliationPending: true,
+      },
+    },
+  });
+  if (updated.count !== 1) {
+    const current = await prisma.payment.findUnique({ where: { id: payment.id }, select: paymentSelect });
+    if (current && ['SUCCESSFUL', 'FAILED', 'CANCELLED'].includes(current.status)) return { status: current.status };
+    throw new SeekerSubscriptionError('This payment state changed while cancellation was being checked', 409);
+  }
+  return { status: 'PROCESSING', cancellationRequested: true };
 };
 
 export const verifySeekerSubscriptionPayment = async ({
@@ -555,10 +691,13 @@ export const verifySeekerSubscriptionPayment = async ({
       ...(payment.metadata?.manualReviewRequired ? { manualReviewRequired: true } : {}),
     };
   }
-  if (returnProviderFailure && payment.status === 'FAILED' && subscription.status === 'FAILED') {
+  if (!recordCancelledPaymentForReview && returnProviderFailure && payment.status === 'FAILED' && subscription.status === 'FAILED') {
     return { payment: serializePayment(payment), subscription: serializeSubscription(subscription), failed: true };
   }
-  if (returnFailureState && payment.status === 'FAILED' && subscription.status === 'FAILED') {
+  if (!recordCancelledPaymentForReview && payment.status === 'CANCELLED' && subscription.status === 'CANCELLED') {
+    return { payment: serializePayment(payment), subscription: serializeSubscription(subscription), cancelled: true, failureType: 'cancelled' };
+  }
+  if (!recordCancelledPaymentForReview && returnFailureState && payment.status === 'FAILED' && subscription.status === 'FAILED') {
     return {
       payment: serializePayment(payment),
       subscription: serializeSubscription(subscription),
@@ -566,45 +705,67 @@ export const verifySeekerSubscriptionPayment = async ({
       failureType: payment.metadata?.providerStatus === 'cancelled' ? 'cancelled' : 'failed',
     };
   }
-  if (payment.status === 'PROCESSING' && payment.provider !== 'PAYSTACK') {
-    return { payment: serializePayment(payment), subscription: serializeSubscription(subscription), alreadyVerified: false, pending: true };
-  }
   const paymentCanBeVerified = payment.status === 'PENDING'
-    || (payment.provider === 'PAYSTACK' && payment.status === 'PROCESSING');
-  const cancelledPaymentForReview = recordCancelledPaymentForReview
-    && payment.status === 'CANCELLED'
-    && subscription.status === 'CANCELLED';
-  if ((!paymentCanBeVerified && !cancelledPaymentForReview)
-    || (!cancelledPaymentForReview && subscription.status !== 'PENDING')) {
+    || payment.status === 'PROCESSING';
+  const terminalPaymentForReview = recordCancelledPaymentForReview
+    && ['CANCELLED', 'FAILED'].includes(payment.status)
+    && subscription.status === payment.status;
+  if ((!paymentCanBeVerified && !terminalPaymentForReview)
+    || (!terminalPaymentForReview && subscription.status !== 'PENDING')) {
     throw new SeekerSubscriptionError('This payment is no longer awaiting verification', 409);
   }
 
   const markVerificationFailure = async ({ reason, providerStatus, resolvedTransactionId, metadata = {} }) => {
     const transitioned = await prisma.$transaction(async (transaction) => {
       const currentPayment = await transaction.payment.findUnique({ where: { id: payment.id }, select: { status: true, subscriptionId: true, metadata: true } });
-      const canTransitionPayment = currentPayment?.status === 'PENDING'
-        || (payment.provider === 'PAYSTACK' && currentPayment?.status === 'PROCESSING');
+      const canTransitionPayment = ['PENDING', 'PROCESSING'].includes(currentPayment?.status);
       if (!canTransitionPayment) return false;
       if (currentPayment.subscriptionId) {
         const currentSubscription = await transaction.subscription.findUnique({ where: { id: currentPayment.subscriptionId }, select: { status: true } });
         if (!currentSubscription || currentSubscription.status !== 'PENDING') return false;
       }
 
+      const cancelled = ['cancelled', 'canceled'].includes(String(providerStatus ?? '').toLowerCase());
+      const terminalPaymentStatus = cancelled ? 'CANCELLED' : 'FAILED';
       const updatedPayment = await transaction.payment.updateMany({
         where: { id: payment.id, status: currentPayment.status },
-        data: { status: 'FAILED', ...(resolvedTransactionId ? { transactionId: resolvedTransactionId } : {}), verifiedAt: new Date(), metadata: { ...(currentPayment.metadata ?? {}), ...metadata, verificationFailure: reason, ...(providerStatus ? { providerStatus } : {}) } },
+        data: {
+          status: terminalPaymentStatus,
+          ...(resolvedTransactionId ? { transactionId: resolvedTransactionId } : {}),
+          verifiedAt: new Date(),
+          metadata: {
+            ...(currentPayment.metadata ?? {}),
+            ...metadata,
+            verificationFailure: reason,
+            ...(providerStatus ? { providerStatus } : {}),
+            cancellationProviderReconciliationPending: false,
+          },
+        },
       });
       if (updatedPayment.count !== 1) return false;
 
       if (currentPayment.subscriptionId) {
-        const updatedSubscription = await transaction.subscription.updateMany({ where: { id: currentPayment.subscriptionId, status: 'PENDING' }, data: { status: 'FAILED' } });
+        const updatedSubscription = await transaction.subscription.updateMany({
+          where: { id: currentPayment.subscriptionId, status: 'PENDING' },
+          data: {
+            status: terminalPaymentStatus,
+            ...(cancelled ? { cancelledAt: new Date(), cancellationReason: 'PROVIDER_CANCELLED_CHECKOUT' } : {}),
+          },
+        });
         if (updatedSubscription.count !== 1) throw new SeekerSubscriptionError('Subscription verification state changed during processing', 409);
-        await recordSubscriptionEvent({ subscriptionId: currentPayment.subscriptionId, eventType: 'PAYMENT_FAILED', providerReference: payment.providerReference, metadata: { reason, ...(resolvedTransactionId ? { transactionId: resolvedTransactionId } : {}), ...(providerStatus ? { providerStatus } : {}) } }, transaction);
+        await recordSubscriptionEvent({
+          subscriptionId: currentPayment.subscriptionId,
+          eventType: cancelled ? 'CANCELLED' : 'PAYMENT_FAILED',
+          providerReference: payment.providerReference,
+          metadata: { reason, ...(resolvedTransactionId ? { transactionId: resolvedTransactionId } : {}), ...(providerStatus ? { providerStatus } : {}) },
+        }, transaction);
       }
       return true;
     });
 
-    if (transitioned && payment.subscriptionId) {
+    if (transitioned
+      && payment.subscriptionId
+      && !['cancelled', 'canceled'].includes(String(providerStatus ?? '').toLowerCase())) {
       await notifySubscriptionPaymentFailure({ userId, subscriptionId: payment.subscriptionId, paymentId: payment.id, planName: payment.subscription?.plan?.displayName });
     }
     return transitioned;
@@ -612,7 +773,106 @@ export const verifySeekerSubscriptionPayment = async ({
 
   const resolvedTransactionId = transactionId ?? payment.transactionId;
   if (payment.provider === 'FLUTTERWAVE' && !resolvedTransactionId) {
-    return { payment: serializePayment(payment), subscription: serializeSubscription(subscription), alreadyVerified: false, pending: true };
+    const shouldLookupByReference = payment.status === 'PENDING' || payment.status === 'PROCESSING'
+      ? payment.metadata?.cancellationProviderReconciliationPending === true || isFlutterwaveCheckoutExpired(payment)
+      : terminalPaymentForReview;
+    if (!shouldLookupByReference) {
+      return { payment: serializePayment(payment), subscription: serializeSubscription(subscription), alreadyVerified: false, pending: true };
+    }
+    let transactionIds;
+    try {
+      transactionIds = await getFlutterwaveTransactionsForSubscriptionPayment(payment);
+    } catch {
+      throw new SeekerSubscriptionError('Payment confirmation is temporarily unavailable. Please check again shortly.', 503);
+    }
+    if (transactionIds.length) {
+      let selectedTransactionId = transactionIds[0];
+      let successfulTransactionIds = [];
+      if (transactionIds.length > 1) {
+        const verifiedTransactions = [];
+        try {
+          for (const candidateId of transactionIds) {
+            const candidate = await verifyFlutterwaveTransaction(candidateId);
+            const candidateReference = String(candidate?.tx_ref || candidate?.reference || '');
+            const candidateIdFromProvider = String(candidate?.id ?? candidate?.transaction_id ?? '');
+            if (candidateReference !== payment.providerReference || candidateIdFromProvider !== candidateId) {
+              throw new SeekerSubscriptionError('Flutterwave returned a transaction that does not match this payment', 422);
+            }
+            verifiedTransactions.push({
+              id: candidateId,
+              status: String(candidate?.status ?? '').toLowerCase(),
+            });
+          }
+        } catch (error) {
+          if (error instanceof SeekerSubscriptionError) throw error;
+          throw new SeekerSubscriptionError('Payment confirmation is temporarily unavailable. Please check again shortly.', 503);
+        }
+        successfulTransactionIds = verifiedTransactions
+          .filter((candidate) => candidate.status === 'successful')
+          .map((candidate) => candidate.id);
+        const selected = verifiedTransactions.find((candidate) => candidate.status === 'successful')
+          ?? verifiedTransactions.find((candidate) => ['pending', 'processing', 'queued', 'incomplete'].includes(candidate.status))
+          ?? verifiedTransactions[verifiedTransactions.length - 1];
+        selectedTransactionId = selected.id;
+      }
+
+      const result = await verifySeekerSubscriptionPayment({
+        userId,
+        providerReference,
+        transactionId: selectedTransactionId,
+        returnProviderFailure,
+        returnFailureState,
+        recordCancelledPaymentForReview,
+      });
+      if (successfulTransactionIds.length > 1 && result.payment.status === 'SUCCESSFUL') {
+        const paymentWithReview = await recordAdditionalFlutterwaveSubscriptionSuccesses({
+          paymentId: payment.id,
+          primaryTransactionId: result.payment.transactionId,
+          additionalTransactionIds: successfulTransactionIds.filter((id) => id !== result.payment.transactionId),
+        });
+        if (!paymentWithReview) {
+          throw new SeekerSubscriptionError('Payment changed while recording additional provider transactions', 409);
+        }
+        await createNotification({
+          recipientUserId: userId,
+          type: 'ALERT',
+          category: 'PAYMENT',
+          eventKey: `subscription:payment-manual-review:${payment.id}`,
+          title: 'Additional subscription payment needs review',
+          message: 'Flutterwave confirmed more than one successful transaction for this subscription reference. Your subscription access is protected against duplicate activation; the additional charge requires review.',
+          link: '/seeker/payments',
+        }).catch(() => undefined);
+        return {
+          ...result,
+          payment: serializePayment(paymentWithReview),
+          manualReviewRequired: true,
+        };
+      }
+      return result;
+    }
+    const now = new Date();
+    const checkoutExpired = isFlutterwaveCheckoutExpired(payment, now);
+    await prisma.payment.updateMany({
+      where: { id: payment.id, status: payment.status },
+      data: {
+        status: ['PENDING', 'PROCESSING'].includes(payment.status) ? 'PROCESSING' : payment.status,
+        metadata: {
+          ...(payment.metadata ?? {}),
+          ...(checkoutExpired ? { checkoutSessionExpiredAt: payment.metadata?.checkoutSessionExpiredAt ?? now.toISOString() } : {}),
+          reconciliationLastCheckedAt: now.toISOString(),
+        },
+      },
+    });
+    const currentPayment = await prisma.payment.findUnique({
+      where: { id: payment.id },
+      select: paymentSelect,
+    });
+    return {
+      payment: serializePayment(currentPayment ?? { ...payment, status: 'PROCESSING' }),
+      subscription: serializeSubscription(subscription),
+      alreadyVerified: false,
+      pending: true,
+    };
   }
   if (resolvedTransactionId && !/^[0-9]+$/.test(String(resolvedTransactionId))) {
     throw new SeekerSubscriptionError('A valid provider transaction ID is required', 400);
@@ -658,11 +918,17 @@ export const verifySeekerSubscriptionPayment = async ({
     const transitioned = await markVerificationFailure({ reason: 'provider_payment_not_successful', providerStatus, resolvedTransactionId: String(returnedTransactionId ?? resolvedTransactionId) });
     if (returnProviderFailure || returnFailureState) {
       if (transitioned) {
+        const cancelled = ['cancelled', 'canceled'].includes(providerStatus);
+        const terminalStatus = cancelled ? 'CANCELLED' : 'FAILED';
         return {
-          payment: serializePayment({ ...payment, status: 'FAILED', transactionId: String(returnedTransactionId ?? resolvedTransactionId) }),
-          subscription: serializeSubscription({ ...subscription, status: 'FAILED' }),
-          failed: true,
-          ...(returnFailureState ? { failureType: ['cancelled', 'canceled'].includes(providerStatus) ? 'cancelled' : 'failed' } : {}),
+          payment: serializePayment({ ...payment, status: terminalStatus, transactionId: String(returnedTransactionId ?? resolvedTransactionId) }),
+          subscription: serializeSubscription({
+            ...subscription,
+            status: terminalStatus,
+            ...(cancelled ? { cancelledAt: new Date(), cancellationReason: 'PROVIDER_CANCELLED_CHECKOUT' } : {}),
+          }),
+          ...(cancelled ? { cancelled: true } : { failed: true }),
+          ...(returnFailureState ? { failureType: cancelled ? 'cancelled' : 'failed' } : {}),
         };
       }
       const currentPayment = await prisma.payment.findUnique({
@@ -673,12 +939,13 @@ export const verifySeekerSubscriptionPayment = async ({
       if (currentPayment?.status === 'SUCCESSFUL' && currentSubscription?.status === 'ACTIVE') {
         return { payment: serializePayment(currentPayment), subscription: serializeSubscription(currentSubscription), alreadyVerified: true };
       }
-      if (currentPayment?.status === 'FAILED' && currentSubscription?.status === 'FAILED') {
+      if (['FAILED', 'CANCELLED'].includes(currentPayment?.status)
+        && currentSubscription?.status === currentPayment.status) {
         return {
           payment: serializePayment(currentPayment),
           subscription: serializeSubscription(currentSubscription),
-          failed: true,
-          ...(returnFailureState ? { failureType: ['cancelled', 'canceled'].includes(providerStatus) ? 'cancelled' : 'failed' } : {}),
+          ...(currentPayment.status === 'CANCELLED' ? { cancelled: true } : { failed: true }),
+          ...(returnFailureState ? { failureType: currentPayment.status === 'CANCELLED' ? 'cancelled' : 'failed' } : {}),
         };
       }
       return {
@@ -737,6 +1004,12 @@ export const verifySeekerSubscriptionPayment = async ({
   }
 
   return prisma.$transaction(async (transaction) => {
+    await transaction.$queryRaw`
+      SELECT "id"
+      FROM "User"
+      WHERE "id" = ${userId}
+      FOR UPDATE
+    `;
     const currentPayment = await transaction.payment.findUnique({ where: { id: payment.id }, select: { ...paymentSelect, subscription: { select: subscriptionSelect } } });
     if (!currentPayment) throw new SeekerSubscriptionError('Subscription payment record not found', 404);
     if (currentPayment.status === 'SUCCESSFUL') {
@@ -748,9 +1021,9 @@ export const verifySeekerSubscriptionPayment = async ({
         ...(currentPayment.metadata?.manualReviewRequired ? { manualReviewRequired: true } : {}),
       };
     }
-    if (recordCancelledPaymentForReview
-      && currentPayment.status === 'CANCELLED'
-      && currentPayment.subscription?.status === 'CANCELLED'
+    if (terminalPaymentForReview
+      && currentPayment.status === payment.status
+      && currentPayment.subscription?.status === payment.status
       && currentPayment.userId === userId
       && currentPayment.subscriptionId === subscription.id
       && currentPayment.subscription?.userId === userId
@@ -759,7 +1032,7 @@ export const verifySeekerSubscriptionPayment = async ({
       && new Prisma.Decimal(String(currentPayment.amount)).eq(new Prisma.Decimal(String(payment.amount)))
       && normalizeCurrency(currentPayment.currency) === normalizeCurrency(payment.currency)) {
       const reviewedPayment = await transaction.payment.updateMany({
-        where: { id: currentPayment.id, status: 'CANCELLED' },
+        where: { id: currentPayment.id, status: currentPayment.status },
         data: {
           status: 'SUCCESSFUL',
           transactionId: providerTransactionId,
@@ -769,7 +1042,10 @@ export const verifySeekerSubscriptionPayment = async ({
             providerStatus,
             verifiedAt: new Date().toISOString(),
             manualReviewRequired: true,
-            manualReviewReason: 'PAYMENT_CONFIRMED_AFTER_SUBSCRIPTION_CANCELLATION',
+            cancellationProviderReconciliationPending: false,
+            manualReviewReason: currentPayment.status === 'CANCELLED'
+              ? 'PAYMENT_CONFIRMED_AFTER_SUBSCRIPTION_CANCELLATION'
+              : 'PAYMENT_CONFIRMED_AFTER_SUBSCRIPTION_FAILURE',
           },
         },
       });
@@ -790,7 +1066,9 @@ export const verifySeekerSubscriptionPayment = async ({
           amount: currentPayment.amount.toString(),
           currency: currentPayment.currency,
           manualReviewRequired: true,
-          reason: 'PAYMENT_CONFIRMED_AFTER_SUBSCRIPTION_CANCELLATION',
+          reason: currentPayment.status === 'CANCELLED'
+            ? 'PAYMENT_CONFIRMED_AFTER_SUBSCRIPTION_CANCELLATION'
+            : 'PAYMENT_CONFIRMED_AFTER_SUBSCRIPTION_FAILURE',
         },
       }, transaction);
       return {
@@ -800,8 +1078,7 @@ export const verifySeekerSubscriptionPayment = async ({
         manualReviewRequired: true,
       };
     }
-    const currentPaymentCanBeVerified = currentPayment.status === 'PENDING'
-      || (payment.provider === 'PAYSTACK' && currentPayment.status === 'PROCESSING');
+    const currentPaymentCanBeVerified = ['PENDING', 'PROCESSING'].includes(currentPayment.status);
     if (!currentPaymentCanBeVerified
       || currentPayment.userId !== userId
       || currentPayment.subscriptionId !== subscription.id
@@ -815,7 +1092,35 @@ export const verifySeekerSubscriptionPayment = async ({
 
     const activeSubscription = await getCurrentActiveSubscription(userId, transaction);
     if (activeSubscription && currentPayment.subscriptionId && activeSubscription.id !== currentPayment.subscriptionId) {
-      throw new SeekerSubscriptionError('An active subscription already exists for this user', 409);
+      const updatedPayment = await transaction.payment.update({
+        where: { id: currentPayment.id },
+        data: {
+          status: 'SUCCESSFUL',
+          transactionId: providerTransactionId,
+          verifiedAt: new Date(),
+          metadata: {
+            ...(currentPayment.metadata ?? {}),
+            providerStatus,
+            verifiedAt: new Date().toISOString(),
+            cancellationProviderReconciliationPending: false,
+            manualReviewRequired: true,
+            manualReviewReason: 'PAYMENT_CONFIRMED_WHILE_ANOTHER_SUBSCRIPTION_IS_ACTIVE',
+          },
+        },
+        select: paymentSelect,
+      });
+      await recordSubscriptionEvent({
+        subscriptionId: currentPayment.subscriptionId,
+        eventType: 'PAYMENT_SUCCESSFUL',
+        providerReference: payment.providerReference,
+        metadata: { paymentId: updatedPayment.id, transactionId: providerTransactionId, manualReviewRequired: true },
+      }, transaction);
+      return {
+        payment: serializePayment(updatedPayment),
+        subscription: serializeSubscription(currentPayment.subscription),
+        alreadyVerified: false,
+        manualReviewRequired: true,
+      };
     }
 
     const activationTime = new Date();
@@ -848,7 +1153,12 @@ export const verifySeekerSubscriptionPayment = async ({
         status: 'SUCCESSFUL',
         transactionId: providerTransactionId,
         verifiedAt: new Date(),
-        metadata: { ...(currentPayment.metadata ?? {}), providerStatus, verifiedAt: new Date().toISOString() },
+        metadata: {
+          ...(currentPayment.metadata ?? {}),
+          providerStatus,
+          verifiedAt: new Date().toISOString(),
+          cancellationProviderReconciliationPending: false,
+        },
       },
       select: paymentSelect,
     });
@@ -873,6 +1183,84 @@ export const verifySeekerSubscriptionPayment = async ({
 
     return { payment: serializePayment(updatedPayment), subscription: serializeSubscription(updatedSubscription), alreadyVerified: false };
   });
+};
+
+export const processPendingSeekerSubscriptionReconciliation = async ({ batchSize = 25, now = new Date() } = {}) => {
+  const limit = Number.isInteger(batchSize) ? Math.min(Math.max(batchSize, 1), 100) : 25;
+  const activeCutoff = new Date(now.getTime() - 5 * 60 * 1000);
+  const lookupCutoff = new Date(now.getTime() - FLUTTERWAVE_CHECKOUT_SESSION_MS);
+  const terminalCutoff = new Date(now.getTime() - 30 * 60 * 1000);
+  const paymentWithSubscriptionSelect = {
+    ...paymentSelect,
+    subscription: { select: subscriptionSelect },
+  };
+  const pendingPayments = await prisma.payment.findMany({
+    where: {
+      paymentType: 'SUBSCRIPTION',
+      provider: 'FLUTTERWAVE',
+      status: { in: ['PENDING', 'PROCESSING'] },
+      updatedAt: { lte: activeCutoff },
+      OR: [
+        { transactionId: { not: null } },
+        { createdAt: { lte: lookupCutoff } },
+        { metadata: { path: ['cancellationProviderReconciliationPending'], equals: true } },
+      ],
+    },
+    orderBy: [{ updatedAt: 'asc' }, { createdAt: 'asc' }],
+    take: limit,
+    select: paymentWithSubscriptionSelect,
+  });
+  const terminalPayments = await prisma.payment.findMany({
+    where: {
+      paymentType: 'SUBSCRIPTION',
+      provider: 'FLUTTERWAVE',
+      status: { in: ['FAILED', 'CANCELLED'] },
+      updatedAt: { lte: terminalCutoff },
+    },
+    orderBy: [{ updatedAt: 'asc' }, { createdAt: 'asc' }],
+    take: limit,
+    select: paymentWithSubscriptionSelect,
+  });
+
+  let processed = 0;
+  for (const payment of [...pendingPayments, ...terminalPayments]) {
+    try {
+      await verifySeekerSubscriptionPayment({
+        userId: payment.userId,
+        providerReference: payment.providerReference,
+        transactionId: payment.transactionId ?? payment.metadata?.providerTransactionId ?? undefined,
+        recordCancelledPaymentForReview: ['FAILED', 'CANCELLED'].includes(payment.status),
+      });
+      processed += 1;
+    } catch (error) {
+      console.error('Scheduled subscription payment reconciliation failed', {
+        paymentId: payment.id,
+        provider: 'FLUTTERWAVE',
+        errorName: typeof error?.name === 'string' ? error.name : 'Error',
+        ...(typeof error?.code === 'string' ? { errorCode: error.code } : {}),
+      });
+    } finally {
+      try {
+        const current = await prisma.payment.findUnique({
+          where: { id: payment.id },
+          select: { status: true },
+        });
+        if (current && ['PENDING', 'PROCESSING', 'FAILED', 'CANCELLED'].includes(current.status)) {
+          await prisma.payment.updateMany({
+            where: { id: payment.id, status: current.status },
+            data: { updatedAt: new Date() },
+          });
+        }
+      } catch (error) {
+        console.error('Could not record subscription payment reconciliation check', {
+          paymentId: payment.id,
+          provider: 'FLUTTERWAVE',
+          errorName: typeof error?.name === 'string' ? error.name : 'Error',
+        });
+      }
+    }
+  }
+  return { processed, pending: pendingPayments.length, terminal: terminalPayments.length };
 };
 
 export const listSeekerPlanOptions = async () => {

@@ -109,6 +109,8 @@ const mockAssertPaystackWebhookSignature = jest.fn();
 
 jest.unstable_mockModule('../src/config/database.js', () => ({ prisma: mockPrisma, checkDatabaseHealth: jest.fn() }));
 jest.unstable_mockModule('../src/services/contractPayment.service.js', () => ({
+  cancelEmployerContractPayment: jest.fn(),
+  getEmployerContractPaymentStatus: jest.fn(),
   handleFlutterwaveWebhook: mockContractWebhook,
   handlePaystackContractWebhook: mockContractWebhook,
   getPaystackContractReturnUrl: jest.fn(),
@@ -116,6 +118,9 @@ jest.unstable_mockModule('../src/services/contractPayment.service.js', () => ({
   verifyContractPayment: jest.fn(),
 }));
 jest.unstable_mockModule('../src/services/flutterwave.service.js', () => ({
+  FLUTTERWAVE_CHECKOUT_SESSION_MS: 15 * 60 * 1000,
+  FLUTTERWAVE_CHECKOUT_SESSION_MINUTES: 15,
+  getFlutterwaveTransactionsByReference: jest.fn().mockResolvedValue({ transactions: [], totalPages: 1 }),
   initializeFlutterwavePayment: mockInitializeFlutterwavePayment,
   verifyFlutterwaveTransaction: mockVerifyFlutterwaveTransaction,
   assertFlutterwaveWebhookSignature: mockAssertFlutterwaveWebhookSignature,
@@ -443,6 +448,44 @@ test('stale successful webhook cannot reactivate a cancelled subscription paymen
     where: { id: 'payment-1', status: 'CANCELLED' },
     data: expect.objectContaining({ status: 'SUCCESSFUL', transactionId: '123' }),
   }));
+  expect(mockPrisma.subscription.updateMany).not.toHaveBeenCalled();
+});
+
+test('late successful Flutterwave webhook after a failed payment is recorded for review without activating access', async () => {
+  currentPaymentStatus = 'FAILED';
+  currentSubscriptionStatus = 'FAILED';
+  mockPrisma.payment.findFirst.mockResolvedValue({
+    ...payment('FAILED'),
+    subscription: subscription('FAILED'),
+  });
+
+  const result = await handleFlutterwaveWebhook({ payload: payload() });
+
+  expect(result).toMatchObject({ status: 'SUCCESSFUL', manualReviewRequired: true });
+  expect(currentPaymentStatus).toBe('SUCCESSFUL');
+  expect(currentSubscriptionStatus).toBe('FAILED');
+  expect(currentPaymentMetadata).toMatchObject({
+    manualReviewRequired: true,
+    manualReviewReason: 'PAYMENT_CONFIRMED_AFTER_SUBSCRIPTION_FAILURE',
+  });
+  expect(mockPrisma.subscription.updateMany).not.toHaveBeenCalled();
+});
+
+test('late successful Paystack webhook after a failed payment is recorded for review without activating access', async () => {
+  currentPaymentProvider = 'PAYSTACK';
+  currentPaymentStatus = 'FAILED';
+  currentSubscriptionStatus = 'FAILED';
+
+  const result = await handlePaystackSubscriptionWebhook({ payload: paystackPayload() });
+
+  expect(result.status).toBe('SUCCESSFUL');
+  expect(result.manualReviewRequired).toBe(true);
+  expect(currentPaymentStatus).toBe('SUCCESSFUL');
+  expect(currentSubscriptionStatus).toBe('FAILED');
+  expect(currentPaymentMetadata).toMatchObject({
+    manualReviewRequired: true,
+    manualReviewReason: 'PAYMENT_CONFIRMED_AFTER_SUBSCRIPTION_FAILURE',
+  });
   expect(mockPrisma.subscription.updateMany).not.toHaveBeenCalled();
 });
 

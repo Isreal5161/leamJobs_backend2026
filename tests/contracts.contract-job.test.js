@@ -198,6 +198,8 @@ jest.unstable_mockModule('../src/services/notification.service.js', () => ({
   createNotification: jest.fn().mockResolvedValue({ id: 'notification-1' }),
 }));
 jest.unstable_mockModule('../src/services/flutterwave.service.js', () => ({
+  FLUTTERWAVE_CHECKOUT_SESSION_MS: 15 * 60 * 1000,
+  FLUTTERWAVE_CHECKOUT_SESSION_MINUTES: 15,
   getFlutterwaveTransactionsByReference: jest.fn(),
   initializeFlutterwavePayment: jest.fn(),
   verifyFlutterwaveTransaction: jest.fn(),
@@ -1027,7 +1029,7 @@ test('checkout URL persistence retries without creating a second provider checko
   expect(storedPayment.metadata.checkoutInitialization).toBeNull();
 });
 
-test('definitive checkout initialization failure is terminal and same-key retry remains idempotent', async () => {
+test('definitive checkout initialization failure remains terminal for the same idempotency key', async () => {
   mockPrisma.contract.findUnique.mockImplementation(async () => {
     const record = contractRecord();
     if (storedPayment) record.freelanceDetails.escrow.payments = [storedPayment];
@@ -1043,8 +1045,8 @@ test('definitive checkout initialization failure is terminal and same-key retry 
   const retried = await initializeContractPayment({ contractId, employerId, idempotencyKey: 'retry-init-key' });
 
   expect(mockPrisma.payment.create).toHaveBeenCalledTimes(1);
-  expect(initializeFlutterwavePayment).toHaveBeenCalledTimes(2);
-  expect(retried.payment.checkoutUrl).toBe('https://checkout.test');
+  expect(initializeFlutterwavePayment).toHaveBeenCalledTimes(1);
+  expect(retried.payment.status).toBe('FAILED');
 });
 
 test('a new retry after definitive checkout rejection gets a fresh payment reference', async () => {
@@ -1441,7 +1443,7 @@ test('pending provider status remains recoverable instead of becoming failed', a
   expect(mockPrisma.escrow.update).not.toHaveBeenCalled();
 });
 
-test('an expired Flutterwave checkout without a transaction ID is reconciled by reference and expired when absent', async () => {
+test('an expired Flutterwave checkout without a transaction ID remains processing when lookup is empty', async () => {
   const expiredPayment = payment({
     createdAt: new Date(Date.now() - (24 * 60 * 60 * 1000) - (6 * 60 * 1000)),
     metadata: { contractId, checkoutUrl: 'https://checkout.test' },
@@ -1452,8 +1454,8 @@ test('an expired Flutterwave checkout without a transaction ID is reconciled by 
     .mockResolvedValueOnce(paymentStatusContract({
       paymentRecord: {
         ...expiredPayment,
-        status: 'FAILED',
-        metadata: { ...expiredPayment.metadata, providerStatus: 'expired' },
+        status: 'PROCESSING',
+        metadata: { ...expiredPayment.metadata, checkoutSessionExpiredAt: new Date().toISOString() },
       },
     }));
 
@@ -1463,17 +1465,17 @@ test('an expired Flutterwave checkout without a transaction ID is reconciled by 
     txRef: providerReference,
     page: 1,
   }));
-  expect(result.payment.status).toBe('FAILED');
+  expect(result.payment.status).toBe('PROCESSING');
   expect(mockPrisma.payment.update).toHaveBeenCalledWith(expect.objectContaining({
     data: expect.objectContaining({
-      status: 'FAILED',
-      metadata: expect.objectContaining({ providerStatus: 'expired' }),
+      status: 'PROCESSING',
+      metadata: expect.objectContaining({ checkoutSessionExpiredAt: expect.any(String) }),
     }),
   }));
   expect(mockPrisma.escrow.update).not.toHaveBeenCalled();
 });
 
-test('scheduled reconciliation includes expired Flutterwave checkouts without a transaction ID', async () => {
+test('scheduled reconciliation keeps expired Flutterwave checkouts unresolved when reference lookup is empty', async () => {
   const now = new Date();
   const expiredPayment = payment({
     createdAt: new Date(now.getTime() - (24 * 60 * 60 * 1000) - (6 * 60 * 1000)),
@@ -1496,20 +1498,20 @@ test('scheduled reconciliation includes expired Flutterwave checkouts without a 
     .mockResolvedValueOnce(paymentStatusContract({
       paymentRecord: {
         ...expiredPayment,
-        status: 'FAILED',
-        metadata: { ...expiredPayment.metadata, providerStatus: 'expired' },
+        status: 'PROCESSING',
+        metadata: { ...expiredPayment.metadata, checkoutSessionExpiredAt: new Date().toISOString() },
       },
     }));
 
   const result = await processPendingContractPaymentReconciliation({ now });
 
-  expect(result).toEqual({ examined: 1, reconciled: 1, pending: 0, failed: 0 });
+  expect(result).toEqual({ examined: 1, reconciled: 0, pending: 1, failed: 0 });
   expect(getFlutterwaveTransactionsByReference).toHaveBeenCalledWith(expect.objectContaining({
     txRef: providerReference,
     page: 1,
   }));
   expect(mockPrisma.payment.update).toHaveBeenCalledWith(expect.objectContaining({
-    data: expect.objectContaining({ status: 'FAILED' }),
+    data: expect.objectContaining({ status: 'PROCESSING' }),
   }));
 });
 

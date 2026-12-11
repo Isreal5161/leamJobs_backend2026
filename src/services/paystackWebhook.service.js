@@ -12,7 +12,7 @@ export class PaystackWebhookError extends Error {
   }
 }
 
-const recordCancelledSubscriptionPaymentForReview = async ({ payment, transactionId }) => {
+const recordTerminalSubscriptionPaymentForReview = async ({ payment, transactionId }) => {
   const providerPayment = await verifyPaystackTransaction(payment.providerReference);
   const returnedTransactionId = providerPayment?.id;
   const providerReference = providerPayment?.reference;
@@ -44,13 +44,16 @@ const recordCancelledSubscriptionPaymentForReview = async ({ payment, transactio
       where: { id: payment.id },
       select: { status: true, metadata: true, subscription: { select: { status: true } } },
     });
-    if (currentPayment?.status === 'SUCCESSFUL' && currentPayment.subscription?.status === 'CANCELLED') return true;
-    if (currentPayment?.status !== 'CANCELLED' || currentPayment.subscription?.status !== 'CANCELLED') {
+    if (currentPayment?.status === 'SUCCESSFUL'
+      && currentPayment.subscription?.status === payment.status) return true;
+    if (!['CANCELLED', 'FAILED'].includes(payment.status)
+      || currentPayment?.status !== payment.status
+      || currentPayment.subscription?.status !== payment.status) {
       throw new PaystackWebhookError('Subscription payment state changed during reconciliation', 409);
     }
 
     const updated = await transaction.payment.updateMany({
-      where: { id: payment.id, status: 'CANCELLED' },
+      where: { id: payment.id, status: payment.status },
       data: {
         status: 'SUCCESSFUL',
         transactionId: String(transactionId),
@@ -59,7 +62,10 @@ const recordCancelledSubscriptionPaymentForReview = async ({ payment, transactio
           ...(currentPayment.metadata ?? {}),
           providerStatus,
           manualReviewRequired: true,
-          manualReviewReason: 'PAYMENT_CONFIRMED_AFTER_SUBSCRIPTION_CANCELLATION',
+          cancellationProviderReconciliationPending: false,
+          manualReviewReason: payment.status === 'CANCELLED'
+            ? 'PAYMENT_CONFIRMED_AFTER_SUBSCRIPTION_CANCELLATION'
+            : 'PAYMENT_CONFIRMED_AFTER_SUBSCRIPTION_FAILURE',
         },
       },
     });
@@ -104,13 +110,14 @@ export const handlePaystackSubscriptionWebhook = async ({ payload }) => {
   if (payment.transactionId && String(payment.transactionId) !== String(transactionId)) {
     throw new PaystackWebhookError('Paystack transaction ID does not match the subscription payment', 422);
   }
-  if (payment.status === 'CANCELLED' && payment.subscription?.status === 'CANCELLED') {
+  if (['CANCELLED', 'FAILED'].includes(payment.status)
+    && payment.subscription?.status === payment.status) {
     return recordSubscriptionWebhookEvent({
       provider: 'PAYSTACK',
       payload,
       payment,
       transactionId: String(transactionId),
-      processPayment: () => recordCancelledSubscriptionPaymentForReview({ payment, transactionId: String(transactionId) }),
+      processPayment: () => recordTerminalSubscriptionPaymentForReview({ payment, transactionId: String(transactionId) }),
     });
   }
 

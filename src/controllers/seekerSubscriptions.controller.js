@@ -62,6 +62,7 @@ export const cancelSubscriptionPayment = async (req, res, next) => {
     const result = await cancelSeekerSubscriptionPayment({
       userId: req.user.sub,
       providerReference: req.validatedBody.providerReference,
+      transactionId: req.validatedBody.transactionId,
     });
     return res.status(200).json({ success: true, data: result });
   } catch (error) {

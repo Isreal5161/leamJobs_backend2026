@@ -88,6 +88,8 @@ let storedPayment;
 
 jest.unstable_mockModule('../src/config/database.js', () => ({ prisma: mockPrisma, checkDatabaseHealth: jest.fn() }));
 jest.unstable_mockModule('../src/services/flutterwave.service.js', () => ({
+  FLUTTERWAVE_CHECKOUT_SESSION_MS: 15 * 60 * 1000,
+  FLUTTERWAVE_CHECKOUT_SESSION_MINUTES: 15,
   getFlutterwaveTransactionsByReference: jest.fn(),
   initializeFlutterwavePayment: jest.fn(),
   verifyFlutterwaveTransaction: jest.fn(),
