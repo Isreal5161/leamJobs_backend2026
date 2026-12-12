@@ -1568,6 +1568,57 @@ test('scheduled reconciliation resolves an abandoned checkout when Flutterwave l
   }));
 });
 
+test('late successful contract-funding verification can safely fund an abandoned attempt once', async () => {
+  const abandonedPayment = payment({
+    status: 'FAILED',
+    metadata: {
+      contractId,
+      localResolution: 'CHECKOUT_ABANDONED',
+      verificationFailure: 'checkout_abandoned_after_reconciliation_window',
+    },
+  });
+  storedPayment = abandonedPayment;
+  mockPrisma.contract.findFirst
+    .mockResolvedValueOnce(paymentContractLookup({ paymentRecord: abandonedPayment }))
+    .mockResolvedValueOnce({
+      id: contractId,
+      type: 'CONTRACT_PROJECT',
+      applicationId,
+      status: 'PENDING',
+      employerId,
+      freelanceDetails: { currency: 'NGN' },
+    })
+    .mockResolvedValueOnce(contractRecord());
+  mockPrisma.contract.findUnique.mockResolvedValue(contractRecord());
+  verifyFlutterwaveTransaction.mockResolvedValue({
+    id: 456789,
+    tx_ref: providerReference,
+    amount: 525000,
+    currency: 'NGN',
+    status: 'successful',
+  });
+
+  const result = await verifyContractPayment({
+    contractId,
+    employerId,
+    providerReference,
+    transactionId: '456789',
+  });
+
+  expect(result.payment.status).toBe('SUCCESSFUL');
+  expect(result.payment.manualReviewRequired).toBe(false);
+  expect(mockPrisma.escrow.update).toHaveBeenCalledTimes(1);
+  expect(mockPrisma.financialLedgerEntry.createMany).toHaveBeenCalledTimes(1);
+  expect(mockPrisma.payment.update).toHaveBeenCalledWith(expect.objectContaining({
+    where: { id: paymentId },
+    data: expect.objectContaining({
+      status: 'SUCCESSFUL',
+      transactionId: '456789',
+      metadata: expect.objectContaining({ localResolution: 'CHECKOUT_ABANDONED' }),
+    }),
+  }));
+});
+
 test('a late successful Flutterwave transaction sharing a funded reference is flagged without duplicate escrow funding', async () => {
   const existingPayment = payment({
     status: 'SUCCESSFUL',

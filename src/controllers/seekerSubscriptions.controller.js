@@ -77,6 +77,7 @@ export const verifySubscriptionPayment = async (req, res, next) => {
       providerReference: req.validatedBody.providerReference,
       transactionId: req.validatedBody.transactionId,
       returnFailureState: req.validatedBody.returnFailureState,
+      recordCancelledPaymentForReview: true,
     });
     return res.status(200).json({ success: true, data: result });
   } catch (error) {

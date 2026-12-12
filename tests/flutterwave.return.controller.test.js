@@ -56,6 +56,7 @@ test('Flutterwave return callback verifies server-side and redirects without req
   expect(mockReconcileFlutterwaveReturn).toHaveBeenCalledWith(expect.objectContaining({
     providerReference,
     transactionId: '123',
+    returnStatus: 'cancelled',
   }));
 });
 

@@ -16,6 +16,7 @@ import { assertFreelancePaymentFeatureEnabled } from '../config/freelancePayment
 import { initializeSeekerWallet } from './wallet.service.js';
 import { assertFlutterwaveUsdCollectionAvailable } from '../config/flutterwaveUsdCapabilities.js';
 import { buildFlutterwaveReturnUrl } from '../utils/flutterwaveReturnUrl.js';
+import { isFlutterwaveAbandonmentResolutionDue } from '../utils/flutterwavePaymentPolicy.js';
 
 export class ContractPaymentError extends Error {
   constructor(message, status = 409) {
@@ -61,6 +62,7 @@ const paymentResponse = (payment) => ({
   providerCancellationConfirmed: ['cancelled', 'canceled'].includes(
     String(payment.metadata?.providerStatus ?? '').toLowerCase(),
   ),
+  locallyAbandoned: payment.metadata?.localResolution === 'CHECKOUT_ABANDONED',
   manualReviewRequired: payment.metadata?.manualReviewRequired === true,
   manualReviewReason: typeof payment.metadata?.manualReviewReason === 'string'
     ? payment.metadata.manualReviewReason
@@ -1131,6 +1133,9 @@ const employerPaymentStatusResponse = (snapshot, providerMessage) => {
           : payment.status === 'SUCCESSFUL'
             ? 'The provider confirmed this payment and the contract escrow is funded.'
             : payment.status === 'FAILED'
+              && payment.metadata?.localResolution === 'CHECKOUT_ABANDONED'
+              ? 'No provider transaction was found during the reconciliation window. This checkout was closed locally, not marked as a provider-confirmed failure. You can start a new attempt; if you completed a delayed bank or USSD payment, contact support.'
+              : payment.status === 'FAILED'
               && ['cancelled', 'canceled'].includes(String(payment.metadata?.providerStatus ?? '').toLowerCase())
               ? 'The provider confirmed that this payment attempt was cancelled. You can start a new attempt if the contract is still eligible.'
               : payment.status === 'FAILED'
@@ -1279,6 +1284,22 @@ const reconcileFlutterwavePaymentByReference = async ({
 
   if (!transactionIds.length) {
     const activeAttempt = ['PENDING', 'PROCESSING'].includes(payment.status);
+    if (activeAttempt && isFlutterwaveAbandonmentResolutionDue(payment, now)) {
+      const abandonedPayment = await transitionPaymentStatus(payment, 'FAILED', {
+        ...(payment.metadata ?? {}),
+        contractId,
+        localResolution: 'CHECKOUT_ABANDONED',
+        localResolutionAt: now.toISOString(),
+        verificationFailure: 'checkout_abandoned_after_reconciliation_window',
+        cancellationProviderReconciliationPending: false,
+        [INITIALIZATION_CLAIM_KEY]: null,
+      });
+      return {
+        payment: paymentResponse(abandonedPayment),
+        pending: ['PENDING', 'PROCESSING'].includes(abandonedPayment.status),
+        locallyAbandoned: abandonedPayment.metadata?.localResolution === 'CHECKOUT_ABANDONED',
+      };
+    }
     const currentPayment = await prisma.payment.findUnique({
       where: { id: payment.id },
       select: { metadata: true },
@@ -1862,7 +1883,7 @@ export const processPendingContractPaymentReconciliation = async ({ batchSize = 
             employerId: payment.employerId,
             providerReference: payment.providerReference,
           });
-        if (result.providerConfirmationPending) pending += 1;
+        if (result.providerConfirmationPending || result.pending) pending += 1;
         else reconciled += 1;
         continue;
       }

@@ -1,4 +1,14 @@
 import { prisma } from '../config/database.js';
+import { reconcileFlutterwaveContractReturn } from './contractPayment.service.js';
+import { verifySeekerSubscriptionPayment } from './seekerSubscription.service.js';
+
+export class AdminPaymentReconciliationError extends Error {
+  constructor(message, status = 400) {
+    super(message);
+    this.name = 'AdminPaymentReconciliationError';
+    this.status = status;
+  }
+}
 
 const paymentSelect = {
   id: true,
@@ -79,6 +89,7 @@ const mapPayment = (payment, webhookHistory = []) => {
     failureReason: typeof failureReason === 'string' && /^[a-z0-9_.-]{1,100}$/i.test(failureReason)
       ? failureReason
       : null,
+    locallyAbandoned: payment.metadata?.localResolution === 'CHECKOUT_ABANDONED',
     webhookHistory,
     verifiedAt: payment.verifiedAt,
     createdAt: payment.createdAt,
@@ -164,5 +175,79 @@ export const listAdminPayments = async ({ limit, cursor, status, paymentType, pr
       webhookHistoryByReference.get(`${payment.provider}:${payment.providerReference}`) ?? [],
     )),
     nextCursor: payments.length > limit ? items[items.length - 1].id : null,
+  };
+};
+
+export const reconcileAdminFlutterwavePayment = async ({ paymentId, requestId }) => {
+  const payment = await prisma.payment.findUnique({
+    where: { id: paymentId },
+    select: {
+      id: true,
+      provider: true,
+      paymentType: true,
+      providerReference: true,
+      transactionId: true,
+      userId: true,
+      status: true,
+    },
+  });
+  if (!payment) throw new AdminPaymentReconciliationError('Payment record not found', 404);
+  if (payment.provider !== 'FLUTTERWAVE'
+    || !['CONTRACT_FUNDING', 'SUBSCRIPTION'].includes(payment.paymentType)) {
+    throw new AdminPaymentReconciliationError('This payment type cannot be reconciled through Flutterwave', 409);
+  }
+
+  const transactionId = typeof payment.transactionId === 'string' && /^\d{1,32}$/.test(payment.transactionId)
+    ? payment.transactionId
+    : undefined;
+  try {
+    if (payment.paymentType === 'CONTRACT_FUNDING') {
+      await reconcileFlutterwaveContractReturn({
+        providerReference: payment.providerReference,
+        transactionId,
+      });
+    } else {
+      await verifySeekerSubscriptionPayment({
+        userId: payment.userId,
+        providerReference: payment.providerReference,
+        transactionId,
+        returnFailureState: true,
+        recordCancelledPaymentForReview: true,
+        forceReferenceLookup: !transactionId,
+      });
+    }
+  } catch (error) {
+    if (!error?.reconciliationComplete) throw error;
+  }
+
+  const current = await prisma.payment.findUnique({
+    where: { id: payment.id },
+    select: {
+      id: true,
+      status: true,
+      transactionId: true,
+      verifiedAt: true,
+      metadata: true,
+    },
+  });
+  if (!current) throw new AdminPaymentReconciliationError('Payment record disappeared during reconciliation', 409);
+  console.info('Admin Flutterwave payment reconciliation completed', {
+    requestId,
+    paymentId: payment.id,
+    paymentType: payment.paymentType,
+    status: current.status,
+    localResolution: current.metadata?.localResolution === 'CHECKOUT_ABANDONED'
+      ? 'CHECKOUT_ABANDONED'
+      : null,
+  });
+  return {
+    paymentId: current.id,
+    status: current.status,
+    transactionId: current.transactionId,
+    verifiedAt: current.verifiedAt,
+    localResolution: current.metadata?.localResolution === 'CHECKOUT_ABANDONED'
+      ? 'CHECKOUT_ABANDONED'
+      : null,
+    manualReviewRequired: current.metadata?.manualReviewRequired === true,
   };
 };

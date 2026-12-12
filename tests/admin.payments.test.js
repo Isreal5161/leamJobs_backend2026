@@ -72,9 +72,14 @@ beforeEach(() => {
 
 test('requires authentication and ADMIN authorization', async () => {
   expect((await request(app).get('/api/admin/payments')).status).toBe(401);
+  expect((await request(app).post(`/api/admin/payments/${paymentId}/reconcile`)).status).toBe(401);
   for (const [role, subject] of [['SEEKER', seekerId], ['EMPLOYER', employerId]]) {
     const response = await request(app).get('/api/admin/payments').set('Authorization', `Bearer ${token(role, subject)}`);
     expect(response.status).toBe(403);
+    const reconcileResponse = await request(app)
+      .post(`/api/admin/payments/${paymentId}/reconcile`)
+      .set('Authorization', `Bearer ${token(role, subject)}`);
+    expect(reconcileResponse.status).toBe(403);
   }
 });
 

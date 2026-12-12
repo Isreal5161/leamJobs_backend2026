@@ -13,6 +13,19 @@ const querySchema = z.object({
   to: dateQuery,
   search: z.string().trim().max(120).optional(),
 }).strict();
+const paymentIdSchema = z.string().uuid();
+
+export const validateAdminPaymentId = (req, res, next) => {
+  const result = paymentIdSchema.safeParse(req.params.paymentId);
+  if (!result.success) {
+    return res.status(400).json({
+      message: 'Validation failed',
+      errors: [{ field: 'paymentId', message: 'Payment ID must be a UUID' }],
+    });
+  }
+  req.validatedParams = { paymentId: result.data };
+  return next();
+};
 
 const startOfUtcDay = (value) => new Date(`${value}T00:00:00.000Z`);
 

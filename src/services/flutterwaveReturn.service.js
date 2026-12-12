@@ -74,7 +74,7 @@ const isReconciliationError = (error) => (
   || error?.name === 'FlutterwaveRequestError'
 );
 
-export const reconcileFlutterwaveReturn = async ({ providerReference, transactionId, requestId }) => {
+export const reconcileFlutterwaveReturn = async ({ providerReference, transactionId, returnStatus = 'unknown', requestId }) => {
   const payment = await prisma.payment.findUnique({
     where: { providerReference },
     select: paymentReturnSelect,
@@ -85,6 +85,15 @@ export const reconcileFlutterwaveReturn = async ({ providerReference, transactio
   }
 
   const redirectPath = paymentResultPath(payment);
+  console.info('Flutterwave return requested reconciliation', {
+    requestId,
+    paymentId: payment.id,
+    paymentType: payment.paymentType,
+    providerReturnStatus: ['successful', 'failed', 'cancelled', 'canceled'].includes(returnStatus)
+      ? returnStatus
+      : 'unknown',
+    providerStatusVerified: false,
+  });
   const verifiedTransactionId = typeof transactionId === 'string' && /^\d+$/.test(transactionId)
     ? transactionId
     : undefined;

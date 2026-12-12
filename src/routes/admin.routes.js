@@ -63,10 +63,11 @@ import {
   validateContractPaymentStatus,
   validateContractPaymentVerification,
 } from '../validators/contract.validation.js';
-import { validateAdminPaymentsQuery } from '../validators/adminPayments.validation.js';
+import { validateAdminPaymentId, validateAdminPaymentsQuery } from '../validators/adminPayments.validation.js';
 import {
   listAdminConversionOperationsController,
   listAdminPaymentsController,
+  reconcileAdminFlutterwavePaymentController,
 } from '../controllers/adminPayments.controller.js';
 import { validateAdminConversionOperationsQuery } from '../validators/adminConversionOperations.validation.js';
 import { validateAdminContractsQuery } from '../validators/adminContracts.validation.js';
@@ -115,6 +116,7 @@ adminRouter.get('/analytics', requireAdminPermissions(['analytics.view', 'financ
 adminRouter.get('/platform-fee', requireAdminPermission('fees.view'), getAdminPlatformFee);
 adminRouter.patch('/platform-fee', requireAdminPermission('fees.manage'), validatePlatformFeeUpdate, updateAdminPlatformFee);
 adminRouter.get('/payments', requireAdminPermission('finance.payments.view'), validateAdminPaymentsQuery, listAdminPaymentsController);
+adminRouter.post('/payments/:paymentId/reconcile', requireAdminPermission('finance.payments.view'), validateAdminPaymentId, reconcileAdminFlutterwavePaymentController);
 adminRouter.get(
   '/conversion-operations',
   requireAdminPermission('finance.conversions.view'),

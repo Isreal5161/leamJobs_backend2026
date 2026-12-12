@@ -9,6 +9,7 @@ export const flutterwavePaymentReturn = async (req, res, next) => {
   const transactionReference = queryValue(req.query.tx_ref) || queryValue(req.query.reference);
   const resolvedReference = transactionReference || providerReference;
   const state = queryValue(req.query.state);
+  const returnStatus = queryValue(req.query.status).toLowerCase();
   if (!resolvedReference
     || (providerReference && transactionReference && providerReference !== transactionReference)
     || !verifyFlutterwaveReturnState(resolvedReference, state)) {
@@ -20,6 +21,9 @@ export const flutterwavePaymentReturn = async (req, res, next) => {
     const result = await reconcileFlutterwaveReturn({
       providerReference: resolvedReference,
       transactionId: /^\d{1,32}$/.test(transactionId) ? transactionId : undefined,
+      returnStatus: ['successful', 'failed', 'cancelled', 'canceled'].includes(returnStatus)
+        ? returnStatus
+        : 'unknown',
       requestId: req.id,
     });
     const frontendBaseUrl = env.FRONTEND_URL_PROD || env.FRONTEND_URL;

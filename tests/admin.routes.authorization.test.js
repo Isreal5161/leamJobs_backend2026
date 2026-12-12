@@ -39,6 +39,7 @@ const expectedPermissionsByRoute = new Map([
   ['GET /platform-fee', ['fees.view']],
   ['PATCH /platform-fee', ['fees.manage']],
   ['GET /payments', ['finance.payments.view']],
+  ['POST /payments/:paymentId/reconcile', ['finance.payments.view']],
   ['GET /conversion-operations', ['finance.conversions.view']],
   ['GET /withdrawals', ['finance.withdrawals.view']],
   ['GET /withdrawals/:id', ['finance.withdrawals.view']],

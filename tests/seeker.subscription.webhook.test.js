@@ -477,6 +477,31 @@ test('late successful Flutterwave webhook after a failed payment is recorded for
   expect(mockPrisma.subscription.updateMany).not.toHaveBeenCalled();
 });
 
+test('late successful Flutterwave webhook after local checkout abandonment is recorded for review', async () => {
+  currentPaymentStatus = 'FAILED';
+  currentSubscriptionStatus = 'CANCELLED';
+  currentPaymentMetadata = {
+    localResolution: 'CHECKOUT_ABANDONED',
+    verificationFailure: 'checkout_abandoned_after_reconciliation_window',
+  };
+  mockPrisma.payment.findFirst.mockResolvedValue({
+    ...payment('FAILED'),
+    subscription: subscription('CANCELLED'),
+  });
+
+  const result = await handleFlutterwaveWebhook({ payload: payload() });
+
+  expect(result).toMatchObject({ status: 'SUCCESSFUL', manualReviewRequired: true });
+  expect(currentPaymentStatus).toBe('SUCCESSFUL');
+  expect(currentSubscriptionStatus).toBe('CANCELLED');
+  expect(currentPaymentMetadata).toMatchObject({
+    localResolution: 'CHECKOUT_ABANDONED',
+    manualReviewRequired: true,
+    manualReviewReason: 'PAYMENT_CONFIRMED_AFTER_SUBSCRIPTION_CANCELLATION',
+  });
+  expect(mockPrisma.subscription.updateMany).not.toHaveBeenCalled();
+});
+
 test('late successful Paystack webhook after a failed payment is recorded for review without activating access', async () => {
   currentPaymentProvider = 'PAYSTACK';
   currentPaymentStatus = 'FAILED';

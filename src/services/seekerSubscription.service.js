@@ -15,6 +15,7 @@ import { createNotification } from './notification.service.js';
 import { assertCollectionCurrencyEnabled } from '../config/walletCurrencies.js';
 import { getActiveTrialForUser, getAiUsageState, resolveEffectiveEntitlements, startFreeTrial } from './subscriptionEntitlement.service.js';
 import { buildFlutterwaveReturnUrl } from '../utils/flutterwaveReturnUrl.js';
+import { isFlutterwaveAbandonmentResolutionDue } from '../utils/flutterwavePaymentPolicy.js';
 
 export class SeekerSubscriptionError extends Error {
   constructor(message, status = 400) {
@@ -93,6 +94,7 @@ const serializePayment = (payment) => ({
       : null),
   cancellationRequested: payment.metadata?.cancellationProviderReconciliationPending === true,
   checkoutSessionExpiredAt: payment.metadata?.checkoutSessionExpiredAt ?? null,
+  locallyAbandoned: payment.metadata?.localResolution === 'CHECKOUT_ABANDONED',
   manualReviewRequired: payment.metadata?.manualReviewRequired === true,
 });
 
@@ -175,6 +177,53 @@ const updateSubscriptionReconciliationMetadata = async (payment, { providerStatu
 const recordSubscriptionPaymentReconciliationAttempt = async (payment) => (
   updateSubscriptionReconciliationMetadata(payment, { incrementAttempt: true })
 );
+
+const resolveAbandonedSubscriptionCheckout = async (payment, userId, now) => {
+  const resolvedAt = now.toISOString();
+  const metadata = {
+    ...(payment.metadata ?? {}),
+    localResolution: 'CHECKOUT_ABANDONED',
+    localResolutionAt: resolvedAt,
+    verificationFailure: 'checkout_abandoned_after_reconciliation_window',
+    cancellationProviderReconciliationPending: false,
+  };
+  return prisma.$transaction(async (transaction) => {
+    const updatedPayment = await transaction.payment.updateMany({
+      where: {
+        id: payment.id,
+        userId,
+        subscriptionId: payment.subscriptionId,
+        status: payment.status,
+      },
+      data: { status: 'FAILED', metadata },
+    });
+    if (updatedPayment.count !== 1) return false;
+
+    const updatedSubscription = await transaction.subscription.updateMany({
+      where: { id: payment.subscriptionId, userId, status: 'PENDING' },
+      data: {
+        status: 'CANCELLED',
+        cancelledAt: now,
+        cancellationReason: 'CHECKOUT_ABANDONED',
+      },
+    });
+    if (updatedSubscription.count !== 1) {
+      throw new SeekerSubscriptionError('Subscription state changed while resolving the abandoned checkout', 409);
+    }
+
+    await recordSubscriptionEvent({
+      subscriptionId: payment.subscriptionId,
+      eventType: 'CANCELLED',
+      providerReference: payment.providerReference,
+      metadata: {
+        reason: 'CHECKOUT_ABANDONED_AFTER_RECONCILIATION_WINDOW',
+        providerConfirmed: false,
+        resolvedAt,
+      },
+    }, transaction);
+    return true;
+  });
+};
 
 const getFlutterwaveTransactionsForSubscriptionPayment = async (payment, now = new Date()) => {
   const initializationStartedAt = Date.parse(payment.metadata?.checkoutInitializationStartedAt);
@@ -788,7 +837,8 @@ export const verifySeekerSubscriptionPayment = async ({
     && ((['CANCELLED', 'FAILED'].includes(payment.status) && subscription.status === payment.status)
       || (payment.status === 'FAILED'
         && subscription.status === 'CANCELLED'
-        && ['cancelled', 'canceled'].includes(String(payment.metadata?.providerStatus ?? '').toLowerCase())));
+        && (['cancelled', 'canceled'].includes(String(payment.metadata?.providerStatus ?? '').toLowerCase())
+          || payment.metadata?.localResolution === 'CHECKOUT_ABANDONED')));
   if ((!paymentCanBeVerified && !terminalPaymentForReview)
     || (!terminalPaymentForReview && subscription.status !== 'PENDING')) {
     throw new SeekerSubscriptionError('This payment is no longer awaiting verification', 409);
@@ -937,6 +987,44 @@ export const verifySeekerSubscriptionPayment = async ({
       return result;
     }
     const now = new Date();
+    if (isFlutterwaveAbandonmentResolutionDue(payment, now)) {
+      const transitioned = await resolveAbandonedSubscriptionCheckout(payment, userId, now);
+      if (transitioned) {
+        return {
+          payment: serializePayment({
+            ...payment,
+            status: 'FAILED',
+            metadata: {
+              ...(payment.metadata ?? {}),
+              localResolution: 'CHECKOUT_ABANDONED',
+              localResolutionAt: now.toISOString(),
+              verificationFailure: 'checkout_abandoned_after_reconciliation_window',
+              cancellationProviderReconciliationPending: false,
+            },
+          }),
+          subscription: serializeSubscription({
+            ...subscription,
+            status: 'CANCELLED',
+            cancelledAt: now,
+            cancellationReason: 'CHECKOUT_ABANDONED',
+          }),
+          failed: true,
+          locallyAbandoned: true,
+          failureType: 'abandoned',
+        };
+      }
+      const currentPayment = await prisma.payment.findUnique({
+        where: { id: payment.id },
+        select: { ...paymentSelect, subscription: { select: subscriptionSelect } },
+      });
+      if (currentPayment?.status === 'SUCCESSFUL') {
+        return {
+          payment: serializePayment(currentPayment),
+          subscription: serializeSubscription(currentPayment.subscription),
+          alreadyVerified: true,
+        };
+      }
+    }
     const checkoutExpired = isFlutterwaveCheckoutExpired(payment, now);
     const currentPaymentBeforeUpdate = await prisma.payment.findUnique({
       where: { id: payment.id },
@@ -955,13 +1043,17 @@ export const verifySeekerSubscriptionPayment = async ({
     });
     const currentPayment = await prisma.payment.findUnique({
       where: { id: payment.id },
-      select: paymentSelect,
+      select: { ...paymentSelect, subscription: { select: subscriptionSelect } },
     });
     return {
       payment: serializePayment(currentPayment ?? { ...payment, status: 'PROCESSING' }),
-      subscription: serializeSubscription(subscription),
+      subscription: serializeSubscription(currentPayment?.subscription ?? subscription),
       alreadyVerified: false,
-      pending: true,
+      pending: ['PENDING', 'PROCESSING'].includes(currentPayment?.status ?? payment.status),
+      ...(currentPayment?.status === 'FAILED' ? { failed: true } : {}),
+      ...(currentPayment?.metadata?.localResolution === 'CHECKOUT_ABANDONED'
+        ? { locallyAbandoned: true, failureType: 'abandoned' }
+        : {}),
     };
   }
   if (resolvedTransactionId && !/^[0-9]+$/.test(String(resolvedTransactionId))) {
@@ -1126,6 +1218,7 @@ export const verifySeekerSubscriptionPayment = async ({
       FOR UPDATE
     `;
     const currentPayment = await transaction.payment.findUnique({ where: { id: payment.id }, select: { ...paymentSelect, subscription: { select: subscriptionSelect } } });
+
     if (!currentPayment) throw new SeekerSubscriptionError('Subscription payment record not found', 404);
     if (currentPayment.status === 'SUCCESSFUL') {
       const subscription = currentPayment.subscription ?? await transaction.subscription.findUnique({ where: { id: currentPayment.subscriptionId }, select: subscriptionSelect });

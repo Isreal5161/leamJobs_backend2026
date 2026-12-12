@@ -68,7 +68,10 @@ const {
   verifyFlutterwaveTransaction,
 } = await import('../src/services/flutterwave.service.js');
 const { initializePaystackPayment, verifyPaystackTransaction } = await import('../src/services/paystack.service.js');
-const { processPendingSeekerSubscriptionReconciliation } = await import('../src/services/seekerSubscription.service.js');
+const {
+  processPendingSeekerSubscriptionReconciliation,
+  verifySeekerSubscriptionPayment: verifySubscriptionPayment,
+} = await import('../src/services/seekerSubscription.service.js');
 const { default: app } = await import('../src/app.js');
 
 const seekerId = '11111111-1111-4111-8111-111111111111';
@@ -578,6 +581,102 @@ test('scheduled subscription reconciliation selects bounded pending and terminal
       status: { in: ['FAILED', 'CANCELLED'] },
     }),
     take: 3,
+  }));
+});
+
+test('scheduled reconciliation closes an abandoned subscription checkout only after the settlement grace period', async () => {
+  const now = new Date();
+  const abandonedCandidate = pendingPayment({
+    createdAt: new Date(now.getTime() - (24 * 60 * 60 * 1000) - (16 * 60 * 1000)),
+    metadata: {
+      ...pendingPayment().metadata,
+      checkoutUrl: 'https://checkout.test',
+      checkoutExpiresAt: new Date(now.getTime() - (24 * 60 * 60 * 1000) - 60_000).toISOString(),
+    },
+  });
+  createdPayment = abandonedCandidate;
+  mockPrisma.payment.findFirst.mockResolvedValue(abandonedCandidate);
+  mockPrisma.payment.findMany
+    .mockResolvedValueOnce([abandonedCandidate])
+    .mockResolvedValueOnce([]);
+
+  const result = await processPendingSeekerSubscriptionReconciliation({ now });
+
+  expect(result).toEqual({ processed: 1, pending: 1, terminal: 0 });
+  expect(getFlutterwaveTransactionsByReference).toHaveBeenCalledWith(expect.objectContaining({
+    txRef: paymentProviderRef,
+  }));
+  expect(mockPrisma.payment.updateMany).toHaveBeenCalledWith(expect.objectContaining({
+    where: expect.objectContaining({ id: 'payment-1', status: 'PENDING' }),
+    data: expect.objectContaining({
+      status: 'FAILED',
+      metadata: expect.objectContaining({
+        localResolution: 'CHECKOUT_ABANDONED',
+        verificationFailure: 'checkout_abandoned_after_reconciliation_window',
+      }),
+    }),
+  }));
+  expect(mockPrisma.subscription.updateMany).toHaveBeenCalledWith(expect.objectContaining({
+    where: { id: 'sub-1', userId: seekerId, status: 'PENDING' },
+    data: expect.objectContaining({ status: 'CANCELLED', cancellationReason: 'CHECKOUT_ABANDONED' }),
+  }));
+  expect(mockPrisma.subscriptionEvent.create).toHaveBeenCalledWith(expect.objectContaining({
+    data: expect.objectContaining({
+      eventType: 'CANCELLED',
+      metadata: expect.objectContaining({ providerConfirmed: false }),
+    }),
+  }));
+  expect(verifyFlutterwaveTransaction).not.toHaveBeenCalled();
+});
+
+test('late successful Flutterwave payment after local abandonment is recorded for review without subscription activation', async () => {
+  const abandonedPayment = pendingPayment({
+    status: 'FAILED',
+    metadata: {
+      ...pendingPayment().metadata,
+      localResolution: 'CHECKOUT_ABANDONED',
+      verificationFailure: 'checkout_abandoned_after_reconciliation_window',
+    },
+    subscription: {
+      ...pendingPayment().subscription,
+      status: 'CANCELLED',
+      cancellationReason: 'CHECKOUT_ABANDONED',
+    },
+  });
+  createdPayment = abandonedPayment;
+  mockPrisma.payment.findFirst.mockResolvedValue(abandonedPayment);
+  verifyFlutterwaveTransaction.mockResolvedValue({
+    id: 123,
+    tx_ref: paymentProviderRef,
+    amount: 49,
+    currency: 'NGN',
+    status: 'successful',
+  });
+
+  const result = await verifySubscriptionPayment({
+    userId: seekerId,
+    providerReference: paymentProviderRef,
+    transactionId: '123',
+    returnFailureState: true,
+    recordCancelledPaymentForReview: true,
+  });
+
+  expect(result).toMatchObject({
+    payment: { status: 'SUCCESSFUL', manualReviewRequired: true },
+    subscription: { status: 'CANCELLED' },
+    manualReviewRequired: true,
+  });
+  expect(mockPrisma.payment.updateMany).toHaveBeenCalledWith(expect.objectContaining({
+    data: expect.objectContaining({
+      status: 'SUCCESSFUL',
+      metadata: expect.objectContaining({
+        manualReviewRequired: true,
+        manualReviewReason: 'PAYMENT_CONFIRMED_AFTER_SUBSCRIPTION_CANCELLATION',
+      }),
+    }),
+  }));
+  expect(mockPrisma.subscription.updateMany).not.toHaveBeenCalledWith(expect.objectContaining({
+    data: expect.objectContaining({ status: 'ACTIVE' }),
   }));
 });
 
