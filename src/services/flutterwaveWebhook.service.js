@@ -184,17 +184,34 @@ export const recordSubscriptionWebhookEvent = async ({
         providerEventId,
         eventType: eventType || null,
         payloadHash,
+        paymentReference: payment.providerReference,
+        transactionId: transactionId === undefined || transactionId === null ? null : String(transactionId),
       },
     });
   } catch (error) {
     if (error?.code !== 'P2002') throw error;
     existingEvent = await prisma.providerWebhookEvent.findUnique({
       where: { provider_providerEventId: { provider, providerEventId } },
-      select: { payloadHash: true, processedAt: true },
+      select: { payloadHash: true, processedAt: true, paymentReference: true, transactionId: true },
     });
     if (!existingEvent) throw error;
     if (existingEvent.payloadHash !== payloadHash) {
       throw new FlutterwaveWebhookError('Flutterwave reused a webhook event identifier with different content', 409);
+    }
+    if (existingEvent.paymentReference && existingEvent.paymentReference !== payment.providerReference) {
+      throw new FlutterwaveWebhookError('Flutterwave event reference does not match the stored subscription payment', 409);
+    }
+    if (existingEvent.transactionId && existingEvent.transactionId !== String(transactionId)) {
+      throw new FlutterwaveWebhookError('Flutterwave event transaction does not match the stored subscription payment', 409);
+    }
+    if (!existingEvent.paymentReference || !existingEvent.transactionId) {
+      await prisma.providerWebhookEvent.update({
+        where: { provider_providerEventId: { provider, providerEventId } },
+        data: {
+          paymentReference: payment.providerReference,
+          transactionId: transactionId === undefined || transactionId === null ? null : String(transactionId),
+        },
+      });
     }
     if (existingEvent.processedAt) return { duplicate: true };
   }

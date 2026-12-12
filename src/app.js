@@ -15,6 +15,7 @@ import { flutterwaveWebhook, paystackContractReturn } from './controllers/contra
 import { paystackWithdrawalWebhook } from './controllers/withdrawal.controller.js';
 import { readAboutTeamImageController, readSiteContent } from './controllers/siteContent.controller.js';
 import { authBodyIpLimiter } from './middleware/authRateLimit.middleware.js';
+import { flutterwavePaymentReturn } from './controllers/flutterwaveReturn.controller.js';
 
 const app = express();
 
@@ -82,6 +83,24 @@ export const generalApiLimiter = rateLimit({
 });
 app.use(generalApiLimiter);
 
+const flutterwaveReturnLimiter = rateLimit({
+  windowMs: 15 * 60 * 1000,
+  max: 60,
+  standardHeaders: true,
+  legacyHeaders: false,
+  handler: (req, res) => {
+    console.warn('Flutterwave return rate limit reached', {
+      requestId: req.id,
+      method: req.method,
+      path: req.path,
+    });
+    return res.status(429).json({
+      success: false,
+      message: 'Payment status is being checked too often. Please try again later.',
+    });
+  },
+});
+
 app.post('/api/payments/paystack/webhook', express.raw({ type: 'application/json', limit: '1mb' }), paystackWithdrawalWebhook);
 app.post('/api/payments/paystack/withdrawal-webhook', express.raw({ type: 'application/json', limit: '1mb' }), paystackWithdrawalWebhook);
 
@@ -125,6 +144,7 @@ app.use('/api/employer', employerRouter);
 app.use('/api/jobs', publicJobsRouter);
 app.use('/api/public', publicRouter);
 app.use('/api/seeker', seekerRouter);
+app.get('/api/payments/flutterwave/return', flutterwaveReturnLimiter, flutterwavePaymentReturn);
 app.post('/api/payments/flutterwave/webhook', flutterwaveWebhook);
 
 // API v1 routes (will be added as features are implemented)

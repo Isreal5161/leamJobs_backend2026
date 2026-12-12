@@ -15,6 +15,7 @@ import { assertCollectionCurrencyEnabled } from '../config/walletCurrencies.js';
 import { assertFreelancePaymentFeatureEnabled } from '../config/freelancePaymentFeatures.js';
 import { initializeSeekerWallet } from './wallet.service.js';
 import { assertFlutterwaveUsdCollectionAvailable } from '../config/flutterwaveUsdCapabilities.js';
+import { buildFlutterwaveReturnUrl } from '../utils/flutterwaveReturnUrl.js';
 
 export class ContractPaymentError extends Error {
   constructor(message, status = 409) {
@@ -57,6 +58,9 @@ const paymentResponse = (payment) => ({
       : null),
   cancellationRequested: payment.metadata?.cancellationProviderReconciliationPending === true,
   checkoutSessionExpiredAt: payment.metadata?.checkoutSessionExpiredAt ?? null,
+  providerCancellationConfirmed: ['cancelled', 'canceled'].includes(
+    String(payment.metadata?.providerStatus ?? '').toLowerCase(),
+  ),
   manualReviewRequired: payment.metadata?.manualReviewRequired === true,
   manualReviewReason: typeof payment.metadata?.manualReviewReason === 'string'
     ? payment.metadata.manualReviewReason
@@ -70,7 +74,7 @@ const INITIALIZATION_CLAIM_KEY = 'checkoutInitialization';
 const MAX_WEBHOOK_ATTEMPTS = 6;
 const WEBHOOK_LEASE_MS = 15 * 60 * 1000;
 const WEBHOOK_RETRY_DELAYS_MS = [60_000, 5 * 60_000, 30 * 60_000, 2 * 60 * 60_000, 12 * 60 * 60_000];
-const PAYMENT_RECONCILIATION_GRACE_MS = 5 * 60 * 1000;
+const PAYMENT_RECONCILIATION_GRACE_MS = 30 * 1000;
 const MAX_FLUTTERWAVE_TRANSACTION_PAGES = 10;
 
 // Legacy snapshots store a lower seeker net; zero-fee rows are equivalent under either model.
@@ -369,7 +373,7 @@ export const initializeContractPayment = async ({ contractId, employerId, idempo
     await releaseInitializationClaim(attempt.payment.id, attempt.initializationToken);
     throw new ContractPaymentError('Employer email is required to start payment', 422);
   }
-  const frontendBaseUrl = env.FRONTEND_URL || env.FRONTEND_URL_PROD;
+  const frontendBaseUrl = env.FRONTEND_URL_PROD || env.FRONTEND_URL;
   if (!frontendBaseUrl) {
     await releaseInitializationClaim(attempt.payment.id, attempt.initializationToken);
     throw new ContractPaymentError('Frontend return URL is not configured', 503);
@@ -402,10 +406,7 @@ export const initializeContractPayment = async ({ contractId, employerId, idempo
           projectAmount: attempt.payment.metadata?.projectAmount ?? amount,
           platformFeeAmount: attempt.payment.metadata?.platformFeeAmount ?? '0.00',
         },
-        redirectUrl: new URL(
-          attempt.payment.metadata?.returnPath || getPaymentReturnPath(redirectPath, contractId, attempt.payment.providerReference),
-          `${frontendBaseUrl.replace(/\/$/, '')}/`,
-        ).toString(),
+        redirectUrl: buildFlutterwaveReturnUrl(attempt.payment.providerReference, frontendBaseUrl),
       });
     if (checkout.providerReference !== attempt.payment.providerReference) {
       const referenceError = new ContractPaymentError('Payment provider returned an unexpected reference', 502);
@@ -632,7 +633,10 @@ const transitionPaymentStatus = async (payment, status, metadata, webhookClaim =
   if (!['PENDING', 'PROCESSING'].includes(current.status) || !['UNFUNDED', 'FUNDING'].includes(escrow.status)) return current;
   return transaction.payment.update({
     where: { id: payment.id },
-    data: { status, metadata },
+    data: {
+      status,
+      metadata: { ...(current.metadata ?? {}), ...metadata },
+    },
     select: paymentSelect,
   });
 });
@@ -756,6 +760,7 @@ export const verifyContractPayment = async ({ contractId, employerId, providerRe
       contract: await getContractForPayment(resolvedContractId, employerId),
     };
   }
+  await recordContractPaymentReconciliationAttempt(payment);
   const providerPayment = payment.provider === 'PAYSTACK'
     ? await verifyPaystackTransaction(payment.providerReference)
     : await verifyFlutterwaveTransaction(transactionId);
@@ -784,10 +789,12 @@ export const verifyContractPayment = async ({ contractId, employerId, providerRe
   }
 
   if (verification.status === 'FAILED' || verification.status === 'CANCELLED') {
-    const updatedPayment = await transitionPaymentStatus(payment, verification.status, {
+    const providerCancelled = verification.status === 'CANCELLED';
+    const updatedPayment = await transitionPaymentStatus(payment, 'FAILED', {
       ...(payment.metadata ?? {}),
       contractId: resolvedContractId,
       providerStatus: String(providerPayment.status ?? ''),
+      verificationFailure: providerCancelled ? 'provider_payment_cancelled' : 'provider_payment_failed',
       providerTransactionId: verification.transactionId,
       cancellationProviderReconciliationPending: false,
     }, webhookClaim);
@@ -797,7 +804,6 @@ export const verifyContractPayment = async ({ contractId, employerId, providerRe
       }
       return { payment: paymentResponse(updatedPayment), contract: await getContractForPayment(resolvedContractId, employerId) };
     }
-    const providerCancelled = verification.status === 'CANCELLED';
     await createNotification({
       recipientUserId: employerId,
       type: 'ALERT',
@@ -1125,7 +1131,10 @@ const employerPaymentStatusResponse = (snapshot, providerMessage) => {
           : payment.status === 'SUCCESSFUL'
             ? 'The provider confirmed this payment and the contract escrow is funded.'
             : payment.status === 'FAILED'
-              ? 'The provider confirmed that this payment failed. You can start a new attempt if the contract is still eligible.'
+              && ['cancelled', 'canceled'].includes(String(payment.metadata?.providerStatus ?? '').toLowerCase())
+              ? 'The provider confirmed that this payment attempt was cancelled. You can start a new attempt if the contract is still eligible.'
+              : payment.status === 'FAILED'
+                ? 'The provider confirmed that this payment failed. You can start a new attempt if the contract is still eligible.'
               : payment.status === 'CANCELLED'
                 ? 'This payment attempt was cancelled. You can start a new attempt if the contract is still eligible.'
                 : payment.status === 'REFUNDED'
@@ -1203,6 +1212,36 @@ const recordAdditionalFlutterwaveSuccesses = async (paymentId, primaryTransactio
   });
 });
 
+const recordContractPaymentReconciliationAttempt = async (payment) => {
+  return prisma.$transaction(async (transaction) => {
+    await transaction.$queryRaw`
+      SELECT "id"
+      FROM "Payment"
+      WHERE "id" = ${payment.id}
+      FOR UPDATE
+    `;
+    const current = await transaction.payment.findUnique({
+      where: { id: payment.id },
+      select: { status: true, metadata: true },
+    });
+    if (!current
+      || current.status !== payment.status
+      || !['PENDING', 'PROCESSING'].includes(current.status)) return current;
+    const metadata = {
+      ...(current.metadata ?? {}),
+      reconciliationAttemptCount: Number.isSafeInteger(current.metadata?.reconciliationAttemptCount)
+        ? current.metadata.reconciliationAttemptCount + 1
+        : 1,
+      reconciliationLastCheckedAt: new Date().toISOString(),
+    };
+    const updated = await transaction.payment.updateMany({
+      where: { id: payment.id, status: current.status },
+      data: { metadata },
+    });
+    return updated.count === 1 ? { ...current, metadata } : current;
+  });
+};
+
 const reconcileFlutterwavePaymentByReference = async ({
   contractId,
   employerId,
@@ -1210,6 +1249,7 @@ const reconcileFlutterwavePaymentByReference = async ({
   payment,
   now,
 }) => {
+  await recordContractPaymentReconciliationAttempt(payment);
   const from = payment.createdAt.toISOString().slice(0, 10);
   const to = now.toISOString().slice(0, 10);
   const transactions = [];
@@ -1239,8 +1279,12 @@ const reconcileFlutterwavePaymentByReference = async ({
 
   if (!transactionIds.length) {
     const activeAttempt = ['PENDING', 'PROCESSING'].includes(payment.status);
+    const currentPayment = await prisma.payment.findUnique({
+      where: { id: payment.id },
+      select: { metadata: true },
+    });
     const metadata = {
-      ...(payment.metadata ?? {}),
+      ...(currentPayment?.metadata ?? payment.metadata ?? {}),
       contractId,
       ...(activeAttempt ? { checkoutSessionExpiredAt: payment.metadata?.checkoutSessionExpiredAt ?? now.toISOString() } : {}),
       reconciliationLastCheckedAt: now.toISOString(),
@@ -1291,6 +1335,29 @@ const reconcileFlutterwavePaymentByReference = async ({
   }
 
   return result;
+};
+
+export const reconcileFlutterwaveContractReturn = async ({ providerReference, transactionId }) => {
+  const { contract, payment } = await findPaymentForVerification({ providerReference });
+  if (payment.provider !== 'FLUTTERWAVE' || payment.paymentType !== 'CONTRACT_FUNDING') {
+    throw new ContractNotFoundError();
+  }
+  if (typeof transactionId === 'string' && /^\d+$/.test(transactionId)) {
+    return verifyContractPayment({
+      contractId: contract.id,
+      employerId: payment.userId,
+      providerReference,
+      transactionId,
+      expectedProvider: 'FLUTTERWAVE',
+    });
+  }
+  return reconcileFlutterwavePaymentByReference({
+    contractId: contract.id,
+    employerId: payment.userId,
+    providerReference,
+    payment,
+    now: new Date(),
+  });
 };
 
 export const getEmployerContractPaymentStatus = async ({
@@ -1361,12 +1428,25 @@ export const cancelEmployerContractPayment = async ({
   const providerTransactionId = providerTransactionForPayment(initialSnapshot.payment, transactionId);
 
   if (initialSnapshot.payment.status === 'PROCESSING'
-    && initialSnapshot.payment.metadata?.cancellationProviderReconciliationPending === true
-    && !providerTransactionId) {
+    && initialSnapshot.payment.provider === 'FLUTTERWAVE') {
+    if (!providerTransactionId
+      && initialSnapshot.payment.metadata?.cancellationProviderReconciliationPending !== true) {
+      await prisma.payment.updateMany({
+        where: { id: initialSnapshot.payment.id, status: 'PROCESSING' },
+        data: {
+          metadata: {
+            ...(initialSnapshot.payment.metadata ?? {}),
+            cancellationRequestedAt: new Date().toISOString(),
+            cancellationProviderReconciliationPending: true,
+          },
+        },
+      });
+    }
     return getEmployerContractPaymentStatus({
       contractId,
       employerId,
       providerReference,
+      ...(providerTransactionId ? { transactionId: providerTransactionId } : {}),
     });
   }
   if (initialSnapshot.payment.status !== 'PENDING') {
@@ -1449,12 +1529,15 @@ export const cancelEmployerContractPayment = async ({
     return readEmployerContractPaymentSnapshot({ contractId, employerId, providerReference }, transaction);
   });
 
-  return employerPaymentStatusResponse(
-    cancelledSnapshot,
-    cancelledSnapshot.payment.status === 'PROCESSING'
-      ? 'Cancellation was requested, but the provider has not confirmed whether a transaction completed. The attempt remains processing, so retry is unavailable until reconciliation.'
-      : undefined,
-  );
+  if (cancelledSnapshot.payment.status === 'PROCESSING'
+    && cancelledSnapshot.payment.metadata?.cancellationProviderReconciliationPending === true) {
+    return getEmployerContractPaymentStatus({
+      contractId,
+      employerId,
+      providerReference,
+    });
+  }
+  return employerPaymentStatusResponse(cancelledSnapshot);
 };
 
 const webhookEventWhere = (eventId, provider = 'FLUTTERWAVE') => ({

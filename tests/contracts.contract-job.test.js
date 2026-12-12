@@ -1515,6 +1515,59 @@ test('scheduled reconciliation keeps expired Flutterwave checkouts unresolved wh
   }));
 });
 
+test('scheduled reconciliation resolves an abandoned checkout when Flutterwave later confirms success', async () => {
+  const now = new Date();
+  const expiredPayment = payment({
+    createdAt: new Date(now.getTime() - (24 * 60 * 60 * 1000)),
+    metadata: { contractId, checkoutUrl: 'https://checkout.test' },
+  });
+  storedPayment = expiredPayment;
+  mockPrisma.$queryRaw.mockResolvedValueOnce([{
+    id: paymentId,
+    provider: 'FLUTTERWAVE',
+    providerReference,
+    transactionId: null,
+    metadata: expiredPayment.metadata,
+    employerId,
+    contractId,
+  }]);
+  getFlutterwaveTransactionsByReference.mockResolvedValue({
+    transactions: [{ id: 456789, tx_ref: providerReference }],
+    totalPages: 1,
+  });
+  mockPrisma.contract.findFirst
+    .mockResolvedValueOnce(paymentStatusContract({ paymentRecord: expiredPayment }))
+    .mockResolvedValueOnce(paymentContractLookup({ paymentRecord: expiredPayment }))
+    .mockResolvedValueOnce({
+      id: contractId,
+      type: 'CONTRACT_PROJECT',
+      applicationId,
+      status: 'PENDING',
+      employerId,
+      freelanceDetails: { currency: 'NGN' },
+    })
+    .mockResolvedValueOnce(contractRecord())
+    .mockResolvedValueOnce(paymentStatusContract({
+      status: 'ACTIVE',
+      escrowStatus: 'FUNDED',
+      paymentRecord: { ...expiredPayment, status: 'SUCCESSFUL', transactionId: '456789' },
+    }));
+
+  const result = await processPendingContractPaymentReconciliation({ now });
+
+  expect(result).toEqual({ examined: 1, reconciled: 1, pending: 0, failed: 0 });
+  expect(getFlutterwaveTransactionsByReference).toHaveBeenCalledWith(expect.objectContaining({
+    txRef: providerReference,
+  }));
+  expect(verifyFlutterwaveTransaction).toHaveBeenCalledWith('456789');
+  expect(mockPrisma.payment.update).toHaveBeenCalledWith(expect.objectContaining({
+    data: expect.objectContaining({ status: 'SUCCESSFUL', transactionId: '456789' }),
+  }));
+  expect(mockPrisma.escrow.update).toHaveBeenCalledWith(expect.objectContaining({
+    data: expect.objectContaining({ status: 'FUNDED' }),
+  }));
+});
+
 test('a late successful Flutterwave transaction sharing a funded reference is flagged without duplicate escrow funding', async () => {
   const existingPayment = payment({
     status: 'SUCCESSFUL',
@@ -1853,6 +1906,39 @@ test('cancellation of an unfinished checkout remains processing and non-retryabl
   expect(result.retryEligible).toBe(false);
   expect(result.providerConfirmationPending).toBe(true);
   expect(verifyFlutterwaveTransaction).not.toHaveBeenCalled();
+  expect(getFlutterwaveTransactionsByReference).toHaveBeenCalledTimes(1);
+});
+
+test('cancellation callback immediately verifies a matching Flutterwave transaction', async () => {
+  storedPayment = payment({ metadata: { contractId, checkoutUrl: 'https://checkout.test' } });
+  mockPrisma.contract.findFirst.mockImplementation(async () => paymentStatusContract({ paymentRecord: storedPayment }));
+  mockPrisma.payment.updateMany.mockImplementation(async ({ where, data }) => {
+    if (where.id === storedPayment.id && where.status === storedPayment.status) {
+      storedPayment = { ...storedPayment, ...data };
+      return { count: 1 };
+    }
+    return { count: 0 };
+  });
+  getFlutterwaveTransactionsByReference.mockResolvedValue({
+    transactions: [{ id: 456789, tx_ref: providerReference }],
+    totalPages: 1,
+  });
+  verifyFlutterwaveTransaction.mockResolvedValue({
+    id: 456789,
+    tx_ref: providerReference,
+    amount: 525000,
+    currency: 'NGN',
+    status: 'cancelled',
+  });
+
+  const result = await cancelEmployerContractPayment({ contractId, employerId, providerReference });
+
+  expect(getFlutterwaveTransactionsByReference).toHaveBeenCalledTimes(1);
+  expect(verifyFlutterwaveTransaction).toHaveBeenCalledWith('456789');
+  expect(result.payment.status).toBe('FAILED');
+  expect(result.payment.providerCancellationConfirmed).toBe(true);
+  expect(result.message).toMatch(/cancelled/i);
+  expect(result.retryEligible).toBe(true);
 });
 
 test('provider-confirmed Flutterwave cancellation becomes retry-eligible only after reconciliation', async () => {
@@ -1871,7 +1957,13 @@ test('provider-confirmed Flutterwave cancellation becomes retry-eligible only af
     .rejects.toMatchObject({ status: 422, reconciliationComplete: true });
 
   expect(mockPrisma.payment.update).toHaveBeenCalledWith(expect.objectContaining({
-    data: expect.objectContaining({ status: 'CANCELLED' }),
+    data: expect.objectContaining({
+      status: 'FAILED',
+      metadata: expect.objectContaining({
+        providerStatus: 'cancelled',
+        verificationFailure: 'provider_payment_cancelled',
+      }),
+    }),
   }));
   expect(mockPrisma.escrow.update).not.toHaveBeenCalled();
 });

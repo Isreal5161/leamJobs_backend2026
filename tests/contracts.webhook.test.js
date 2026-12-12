@@ -99,7 +99,7 @@ const mockPrisma = {
   user: { findUnique: jest.fn() },
   contract: { findFirst: jest.fn(), findUnique: jest.fn() },
   freelanceContract: { update: jest.fn() },
-  payment: { findUnique: jest.fn(), update: jest.fn() },
+  payment: { findUnique: jest.fn(), update: jest.fn(), updateMany: jest.fn() },
   escrow: { findUnique: jest.fn(), update: jest.fn() },
   financialLedgerEntry: { createMany: jest.fn() },
   providerWebhookEvent: { create: jest.fn(), findUnique: jest.fn(), findMany: jest.fn(), update: jest.fn(), updateMany: jest.fn(), delete: jest.fn() },
@@ -183,6 +183,7 @@ beforeEach(() => {
   mockPrisma.providerWebhookEvent.delete.mockResolvedValue({});
   mockPrisma.payment.findUnique.mockResolvedValue(payment());
   mockPrisma.payment.update.mockResolvedValue(payment({ status: 'SUCCESSFUL' }));
+  mockPrisma.payment.updateMany.mockResolvedValue({ count: 1 });
   mockPrisma.escrow.findUnique.mockResolvedValue({ id: escrowId, status: 'UNFUNDED', currency: 'NGN', grossAmount: new Prisma.Decimal('100000.00'), platformFeeAmount: new Prisma.Decimal('5000.00'), seekerNetAmount: new Prisma.Decimal('95000.00') });
   mockPrisma.escrow.update.mockResolvedValue({});
   mockPrisma.freelanceContract.update.mockResolvedValue({});
@@ -637,6 +638,27 @@ test('a provider-confirmed failed payment is recorded as reconciled and remains 
   expect(duplicate).toEqual({ duplicate: true });
   expect(global.fetch).toHaveBeenCalledTimes(1);
   expect(mockPrisma.payment.update).toHaveBeenCalledTimes(1);
+});
+
+test('a provider-confirmed cancellation webhook records FAILED and deduplicates delivery', async () => {
+  global.fetch = jest.fn().mockResolvedValue({
+    ok: true,
+    json: async () => ({ status: 'success', data: { id: 987654, tx_ref: providerReference, amount: 100000, currency: 'NGN', status: 'cancelled' } }),
+  });
+  mockPrisma.payment.update.mockImplementation(async ({ data }) => payment({ status: data.status }));
+
+  await expect(handleFlutterwaveWebhook({ payload: webhookPayload() }))
+    .rejects.toMatchObject({ status: 422, reconciliationComplete: true });
+
+  expect(mockPrisma.payment.update).toHaveBeenCalledWith(expect.objectContaining({
+    data: expect.objectContaining({
+      status: 'FAILED',
+      metadata: expect.objectContaining({ verificationFailure: 'provider_payment_cancelled' }),
+    }),
+  }));
+  expect(webhookEvents.get('webhook-event-1').processedAt).toBeInstanceOf(Date);
+  expect(await handleFlutterwaveWebhook({ payload: webhookPayload() })).toEqual({ duplicate: true });
+  expect(global.fetch).toHaveBeenCalledTimes(1);
 });
 
 test.each([

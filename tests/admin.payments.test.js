@@ -21,6 +21,7 @@ const mockPrisma = {
 
   user: { findUnique: jest.fn() },
   payment: { findMany: jest.fn() },
+  providerWebhookEvent: { findMany: jest.fn() },
 };
 
 jest.unstable_mockModule('../src/config/database.js', () => ({ prisma: mockPrisma, checkDatabaseHealth: jest.fn() }));
@@ -66,6 +67,7 @@ beforeEach(() => {
     return role ? { isActive: true, role } : null;
   });
   mockPrisma.payment.findMany.mockResolvedValue([]);
+  mockPrisma.providerWebhookEvent.findMany.mockResolvedValue([]);
 });
 
 test('requires authentication and ADMIN authorization', async () => {
@@ -154,6 +156,49 @@ test('exposes multiple Flutterwave success details without exposing payment meta
   expect(JSON.stringify(response.body.data.items[0])).not.toContain('must-not-be-exposed');
 });
 
+test('exposes safe reconciliation and webhook diagnostics to payment administrators', async () => {
+  mockPrisma.payment.findMany.mockResolvedValue([{
+    ...payment(),
+    status: 'PROCESSING',
+    metadata: {
+      providerStatus: 'pending',
+      reconciliationLastCheckedAt: '2026-09-10T12:05:00.000Z',
+      reconciliationAttemptCount: 3,
+      verificationFailure: 'provider_timeout',
+      rawProviderResponse: { secret: 'must-not-be-exposed' },
+    },
+  }]);
+  mockPrisma.providerWebhookEvent.findMany.mockResolvedValue([{
+    provider: 'FLUTTERWAVE',
+    paymentReference: 'leamjobs_payment_1',
+    eventType: 'charge.completed',
+    transactionId: '123456',
+    attempts: 2,
+    nextAttemptAt: new Date('2026-09-10T12:10:00.000Z'),
+    processedAt: null,
+    createdAt: new Date('2026-09-10T12:00:00.000Z'),
+  }]);
+
+  const response = await request(app)
+    .get('/api/admin/payments')
+    .set('Authorization', `Bearer ${token('ADMIN', adminId)}`);
+
+  expect(response.status).toBe(200);
+  expect(response.body.data.items[0]).toMatchObject({
+    providerStatus: 'pending',
+    lastVerificationAt: '2026-09-10T12:05:00.000Z',
+    reconciliationAttemptCount: 3,
+    failureReason: 'provider_timeout',
+    webhookHistory: [{
+      eventType: 'charge.completed',
+      transactionId: '123456',
+      attempts: 2,
+      status: 'RETRY_SCHEDULED',
+    }],
+  });
+  expect(JSON.stringify(response.body.data.items[0])).not.toContain('must-not-be-exposed');
+});
+
 test('supports cursor pagination and empty results', async () => {
   const cursor = '88888888-8888-4888-8888-888888888888';
   const response = await request(app)
@@ -163,6 +208,7 @@ test('supports cursor pagination and empty results', async () => {
   expect(response.status).toBe(200);
   expect(response.body).toEqual({ success: true, data: { items: [], nextCursor: null } });
   expect(mockPrisma.payment.findMany.mock.calls[0][0]).toEqual(expect.objectContaining({ cursor: { id: cursor }, skip: 1, take: 11 }));
+  expect(mockPrisma.providerWebhookEvent.findMany).not.toHaveBeenCalled();
 });
 
 test.each([

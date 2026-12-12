@@ -1,6 +1,11 @@
 import { jest } from '@jest/globals';
 import { Prisma } from '@prisma/client';
 
+process.env.FRONTEND_URL = 'http://localhost:5173';
+process.env.FRONTEND_URL_PROD = 'https://leamjobs.production.test';
+process.env.FLUTTERWAVE_RETURN_URL = '';
+process.env.JWT_SECRET = 'contract-return-test-secret';
+
 const contractId = 'cccccccc-cccc-4ccc-8ccc-cccccccccccc';
 const employerId = '11111111-1111-4111-8111-111111111111';
 const seekerId = '33333333-3333-4333-8333-333333333333';
@@ -73,7 +78,7 @@ const contract = ({ escrowStatus = 'UNFUNDED', completionSubmittedAt = null, com
 
 const mockPrisma = {
   contract: { findUnique: jest.fn(), findFirst: jest.fn(), update: jest.fn() },
-  payment: { create: jest.fn(), update: jest.fn(), findUnique: jest.fn() },
+  payment: { create: jest.fn(), update: jest.fn(), updateMany: jest.fn(), findUnique: jest.fn() },
   escrow: { findUnique: jest.fn(), update: jest.fn() },
   freelanceContract: { update: jest.fn() },
   adminAccount: { findMany: jest.fn() },
@@ -144,6 +149,11 @@ beforeEach(() => {
     storedPayment = { ...(storedPayment ?? payment()), ...data };
     return storedPayment;
   });
+  mockPrisma.payment.updateMany.mockImplementation(async ({ where, data }) => {
+    if (storedPayment?.status !== where.status) return { count: 0 };
+    storedPayment = { ...storedPayment, ...data };
+    return { count: 1 };
+  });
   mockPrisma.payment.findUnique.mockImplementation(async () => storedPayment ?? payment());
   mockPrisma.escrow.findUnique.mockResolvedValue({ id: escrowId, status: 'UNFUNDED', currency: 'NGN', grossAmount: new Prisma.Decimal('100000.00'), platformFeeAmount: new Prisma.Decimal('5000.00'), seekerNetAmount: new Prisma.Decimal('95000.00') });
   mockPrisma.escrow.update.mockResolvedValue(undefined);
@@ -161,6 +171,11 @@ test('payment initialization uses server-side gross amount and currency', async 
     data: expect.objectContaining({ amount: new Prisma.Decimal('100000.00'), currency: 'NGN', status: 'PENDING', paymentType: 'CONTRACT_FUNDING', provider: 'FLUTTERWAVE' }),
   }));
   expect(initializeFlutterwavePayment).toHaveBeenCalledWith(expect.objectContaining({ amount: '100000.00', currency: 'NGN' }));
+  const callbackUrl = new URL(initializeFlutterwavePayment.mock.calls[0][0].redirectUrl);
+  expect(callbackUrl.origin).toBe('https://leamjobs.production.test');
+  expect(callbackUrl.pathname).toBe('/api/payments/flutterwave/return');
+  expect(callbackUrl.searchParams.get('providerReference')).toBe(initializeFlutterwavePayment.mock.calls[0][0].txRef);
+  expect(callbackUrl.searchParams.get('state')).toMatch(/^[a-f0-9]{64}$/);
   expect(result.payment.checkoutUrl).toBe('https://checkout.test');
 });
 

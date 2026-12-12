@@ -33,14 +33,11 @@ const paymentSelect = {
 };
 
 const decimalToString = (value) => value?.toString() ?? '0.00';
-const pageResult = (items, limit, mapItem) => {
-  const hasNextPage = items.length > limit;
-  const page = hasNextPage ? items.slice(0, limit) : items;
-  return { items: page.map(mapItem), nextCursor: hasNextPage ? page[page.length - 1].id : null };
-};
 
-const mapPayment = (payment) => {
+const mapPayment = (payment, webhookHistory = []) => {
   const contract = payment.escrow?.freelanceContract?.contract;
+  const providerStatus = payment.metadata?.providerStatus;
+  const failureReason = payment.metadata?.verificationFailure;
   return {
     id: payment.id,
     providerReference: payment.providerReference,
@@ -68,6 +65,21 @@ const mapPayment = (payment) => {
     additionalProviderTransactionIds: Array.isArray(payment.metadata?.additionalProviderTransactionIds)
       ? payment.metadata.additionalProviderTransactionIds.filter((id) => typeof id === 'string' && /^\d+$/.test(id))
       : [],
+    providerStatus: typeof providerStatus === 'string' && /^[a-z_]{1,30}$/i.test(providerStatus)
+      ? providerStatus
+      : null,
+    lastVerificationAt: typeof payment.metadata?.reconciliationLastCheckedAt === 'string'
+      && Number.isFinite(Date.parse(payment.metadata.reconciliationLastCheckedAt))
+      ? payment.metadata.reconciliationLastCheckedAt
+      : null,
+    reconciliationAttemptCount: Number.isSafeInteger(payment.metadata?.reconciliationAttemptCount)
+      && payment.metadata.reconciliationAttemptCount >= 0
+      ? payment.metadata.reconciliationAttemptCount
+      : 0,
+    failureReason: typeof failureReason === 'string' && /^[a-z0-9_.-]{1,100}$/i.test(failureReason)
+      ? failureReason
+      : null,
+    webhookHistory,
     verifiedAt: payment.verifiedAt,
     createdAt: payment.createdAt,
     updatedAt: payment.updatedAt,
@@ -111,5 +123,46 @@ export const listAdminPayments = async ({ limit, cursor, status, paymentType, pr
     select: paymentSelect,
   });
 
-  return pageResult(payments, limit, mapPayment);
+  const items = payments.slice(0, limit);
+  const paymentKeys = items.map(({ provider, providerReference }) => ({ provider, paymentReference: providerReference }));
+  const webhookEvents = paymentKeys.length
+    ? await prisma.providerWebhookEvent.findMany({
+      where: { OR: paymentKeys },
+      orderBy: [{ createdAt: 'desc' }, { id: 'desc' }],
+      select: {
+        provider: true,
+        paymentReference: true,
+        eventType: true,
+        transactionId: true,
+        attempts: true,
+        nextAttemptAt: true,
+        processedAt: true,
+        createdAt: true,
+      },
+    })
+    : [];
+  const webhookHistoryByReference = new Map();
+  for (const event of webhookEvents) {
+    const key = `${event.provider}:${event.paymentReference}`;
+    const history = webhookHistoryByReference.get(key) ?? [];
+    history.push({
+      eventType: typeof event.eventType === 'string' ? event.eventType : null,
+      transactionId: typeof event.transactionId === 'string' && /^\d+$/.test(event.transactionId)
+        ? event.transactionId
+        : null,
+      attempts: Number.isSafeInteger(event.attempts) && event.attempts >= 0 ? event.attempts : 0,
+      status: event.processedAt ? 'PROCESSED' : event.nextAttemptAt ? 'RETRY_SCHEDULED' : 'RECEIVED',
+      processedAt: event.processedAt,
+      createdAt: event.createdAt,
+    });
+    webhookHistoryByReference.set(key, history);
+  }
+
+  return {
+    items: items.map((payment) => mapPayment(
+      payment,
+      webhookHistoryByReference.get(`${payment.provider}:${payment.providerReference}`) ?? [],
+    )),
+    nextCursor: payments.length > limit ? items[items.length - 1].id : null,
+  };
 };

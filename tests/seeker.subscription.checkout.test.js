@@ -229,8 +229,15 @@ test('USD subscription checkout uses Flutterwave and a persisted USD payment int
 });
 
 test('authenticated seeker can request cancellation without prematurely terminating the subscription', async () => {
-  const pending = pendingPayment();
-  mockPrisma.payment.findFirst.mockResolvedValue(pending);
+  let currentPayment = pendingPayment();
+  mockPrisma.payment.findFirst.mockImplementation(async () => currentPayment);
+  mockPrisma.payment.updateMany.mockImplementation(async ({ where, data }) => {
+    if (where.id === currentPayment.id && where.status === currentPayment.status) {
+      currentPayment = { ...currentPayment, ...data };
+      return { count: 1 };
+    }
+    return { count: 0 };
+  });
 
   const response = await request(app)
     .post('/api/seeker/subscriptions/payment/cancel')
@@ -248,6 +255,7 @@ test('authenticated seeker can request cancellation without prematurely terminat
     },
   }));
   expect(mockPrisma.subscription.updateMany).not.toHaveBeenCalled();
+  expect(getFlutterwaveTransactionsByReference).toHaveBeenCalledTimes(1);
   expect(mockPrisma.payment.updateMany).toHaveBeenCalledWith(expect.objectContaining({
     where: expect.objectContaining({ id: 'payment-1', status: 'PENDING' }),
     data: expect.objectContaining({
@@ -373,6 +381,10 @@ test('new subscription checkout uses Flutterwave and the trusted database price'
     amount: '49.00',
     currency: 'NGN',
   }));
+  const callbackUrl = new URL(initializeFlutterwavePayment.mock.calls[0][0].redirectUrl);
+  expect(callbackUrl.pathname).toBe('/api/payments/flutterwave/return');
+  expect(callbackUrl.searchParams.get('providerReference')).toBe(initializeFlutterwavePayment.mock.calls[0][0].txRef);
+  expect(callbackUrl.searchParams.get('state')).toMatch(/^[a-f0-9]{64}$/);
   expect(response.body.data.checkoutUrl).toBe('https://checkout.test');
   expect(initializePaystackPayment).not.toHaveBeenCalled();
   expect(mockPrisma.payment.updateMany).toHaveBeenCalledWith(expect.objectContaining({
@@ -754,6 +766,32 @@ test('provider pending response preserves pending subscription and returns pendi
   }));
 });
 
+test('unrecognized Flutterwave payment status remains unresolved instead of becoming failed', async () => {
+  mockPrisma.payment.findFirst.mockResolvedValue(pendingPayment());
+  verifyFlutterwaveTransaction.mockResolvedValue({
+    id: 123,
+    tx_ref: paymentProviderRef,
+    amount: 49,
+    currency: 'NGN',
+    status: 'awaiting_settlement',
+  });
+
+  const response = await request(app)
+    .post('/api/seeker/subscriptions/verify')
+    .set('Authorization', `Bearer ${token('SEEKER', seekerId)}`)
+    .send({ providerReference: paymentProviderRef, transactionId: '123', returnFailureState: true });
+
+  expect(response.status).toBe(200);
+  expect(response.body.data).toMatchObject({
+    pending: true,
+    payment: { status: 'PENDING' },
+    subscription: { status: 'PENDING' },
+  });
+  expect(mockPrisma.payment.updateMany).not.toHaveBeenCalledWith(expect.objectContaining({
+    data: expect.objectContaining({ status: 'FAILED' }),
+  }));
+});
+
 test('reference-only callback remains pending when Flutterwave transaction ID is not available yet', async () => {
   mockPrisma.payment.findFirst.mockResolvedValue(pendingPayment());
 
@@ -924,8 +962,17 @@ test('verified cancelled payment returns a safe cancellation state without activ
   expect(response.body.data.cancelled).toBe(true);
   expect(response.body.data.failed).toBeUndefined();
   expect(response.body.data.failureType).toBe('cancelled');
-  expect(response.body.data.payment.status).toBe('CANCELLED');
+  expect(response.body.data.payment.status).toBe('FAILED');
   expect(response.body.data.subscription.status).toBe('CANCELLED');
+  expect(mockPrisma.payment.updateMany).toHaveBeenCalledWith(expect.objectContaining({
+    data: expect.objectContaining({
+      status: 'FAILED',
+      metadata: expect.objectContaining({
+        providerStatus: 'cancelled',
+        verificationFailure: 'provider_payment_cancelled',
+      }),
+    }),
+  }));
   expect(mockPrisma.subscription.updateMany).not.toHaveBeenCalledWith(expect.objectContaining({
     data: expect.objectContaining({ status: 'ACTIVE' }),
   }));

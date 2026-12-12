@@ -72,7 +72,7 @@ const startServer = async () => {
         }))
         .finally(() => { activeContractWebhookRecovery = null; });
     }, { scheduled: env.NODE_ENV !== 'test' });
-    const contractPaymentReconciliationSchedule = cron.schedule('*/5 * * * *', () => {
+    const contractPaymentReconciliationSchedule = cron.schedule('* * * * *', () => {
       if (activeContractPaymentReconciliation) return;
       activeContractPaymentReconciliation = processPendingContractPaymentReconciliation()
         .catch((error) => console.error('Scheduled contract payment reconciliation failed:', {
@@ -81,7 +81,7 @@ const startServer = async () => {
         }))
         .finally(() => { activeContractPaymentReconciliation = null; });
     }, { scheduled: env.NODE_ENV !== 'test' });
-    const subscriptionPaymentReconciliationSchedule = cron.schedule('*/5 * * * *', () => {
+    const subscriptionPaymentReconciliationSchedule = cron.schedule('* * * * *', () => {
       if (activeSubscriptionPaymentReconciliation) return;
       activeSubscriptionPaymentReconciliation = processPendingSeekerSubscriptionReconciliation()
         .catch((error) => console.error('Scheduled subscription payment reconciliation failed:', {

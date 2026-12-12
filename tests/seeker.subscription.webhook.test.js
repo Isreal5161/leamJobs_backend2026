@@ -210,7 +210,7 @@ beforeEach(() => {
   });
   mockPrisma.payment.updateMany.mockImplementation(async ({ where, data }) => {
     if (currentPaymentStatus !== where.status) return { count: 0 };
-    currentPaymentStatus = data.status;
+    if (data.status) currentPaymentStatus = data.status;
     currentPaymentMetadata = data.metadata ?? currentPaymentMetadata;
     return { count: 1 };
   });
@@ -322,6 +322,10 @@ test('subscription payments route from stored payment identifiers and activate o
   expect(currentPaymentStatus).toBe('SUCCESSFUL');
   expect(currentSubscriptionStatus).toBe('ACTIVE');
   expect(mockContractWebhook).not.toHaveBeenCalled();
+  expect(webhookEvents.get(eventKey)).toMatchObject({
+    paymentReference: reference,
+    transactionId: '123',
+  });
   expect(webhookEvents.get(eventKey).processedAt).toBeInstanceOf(Date);
 });
 
@@ -421,7 +425,9 @@ test.each(['pending', 'failed'])('stale %s webhook cannot downgrade a successful
   expect(staleResult.status).toBe('SUCCESSFUL');
   expect(currentPaymentStatus).toBe('SUCCESSFUL');
   expect(currentSubscriptionStatus).toBe('ACTIVE');
-  expect(mockPrisma.payment.updateMany).not.toHaveBeenCalled();
+  expect(mockPrisma.payment.updateMany).not.toHaveBeenCalledWith(expect.objectContaining({
+    data: expect.objectContaining({ status: expect.any(String) }),
+  }));
 });
 
 test('stale successful webhook cannot reactivate a cancelled subscription payment', async () => {
