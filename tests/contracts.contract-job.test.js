@@ -1469,7 +1469,10 @@ test('an expired Flutterwave checkout without a transaction ID remains processin
   expect(mockPrisma.payment.update).toHaveBeenCalledWith(expect.objectContaining({
     data: expect.objectContaining({
       status: 'PROCESSING',
-      metadata: expect.objectContaining({ checkoutSessionExpiredAt: expect.any(String) }),
+      metadata: expect.objectContaining({
+        localResolution: 'CHECKOUT_ABANDONED',
+        checkoutSessionExpiredAt: expect.any(String),
+      }),
     }),
   }));
   expect(mockPrisma.escrow.update).not.toHaveBeenCalled();
@@ -1614,7 +1617,7 @@ test('late successful contract-funding verification can safely fund an abandoned
     data: expect.objectContaining({
       status: 'SUCCESSFUL',
       transactionId: '456789',
-      metadata: expect.objectContaining({ localResolution: 'CHECKOUT_ABANDONED' }),
+      metadata: expect.objectContaining({ localResolution: null }),
     }),
   }));
 });
@@ -1809,12 +1812,28 @@ test('a second provider success after escrow funding is recorded for review with
   expect(mockPrisma.financialLedgerEntry.createMany).not.toHaveBeenCalled();
 });
 
-test('wrong provider amount does not finalize a Contract Job', async () => {
+test('successful provider amount mismatch is retained for review without funding escrow', async () => {
   mockPrisma.contract.findFirst.mockResolvedValue(paymentContractLookup());
   verifyFlutterwaveTransaction.mockResolvedValue({ id: 456789, tx_ref: providerReference, amount: 500000, currency: 'NGN', status: 'successful' });
-  await expect(verifyContractPayment({ contractId, employerId, providerReference, transactionId: '456789' })).rejects.toMatchObject({ status: 422 });
+  const result = await verifyContractPayment({ contractId, employerId, providerReference, transactionId: '456789' });
+  expect(result).toMatchObject({
+    manualReviewRequired: true,
+    payment: {
+      status: 'SUCCESSFUL',
+      manualReviewReason: 'PROVIDER_SUCCESS_DETAILS_MISMATCH',
+    },
+  });
+  expect(result.payment).not.toHaveProperty('verificationMismatch');
+  expect(mockPrisma.payment.update).toHaveBeenCalledWith(expect.objectContaining({
+    data: expect.objectContaining({
+      metadata: expect.objectContaining({
+        verificationMismatch: expect.objectContaining({ reason: 'AMOUNT_MISMATCH' }),
+      }),
+    }),
+  }));
   expect(mockPrisma.application.updateMany).not.toHaveBeenCalled();
   expect(mockPrisma.escrow.update).not.toHaveBeenCalled();
+  expect(mockPrisma.financialLedgerEntry.createMany).not.toHaveBeenCalled();
 });
 
 test('employer payment status is sourced from the owned contract payment and exposes only backend retry eligibility', async () => {
@@ -1830,6 +1849,32 @@ test('employer payment status is sourced from the owned contract payment and exp
   expect(result.retryEligible).toBe(false);
   expect(result.cancelEligible).toBe(true);
   expect(verifyFlutterwaveTransaction).not.toHaveBeenCalled();
+});
+
+test('legacy locally abandoned failures remain unresolved and cannot be retried', async () => {
+  const abandonedPayment = payment({
+    status: 'FAILED',
+    metadata: {
+      contractId,
+      localResolution: 'CHECKOUT_ABANDONED',
+      verificationFailure: 'checkout_abandoned_after_reconciliation_window',
+    },
+  });
+  const contract = contractRecord();
+  contract.freelanceDetails.escrow.payments = [abandonedPayment];
+  mockPrisma.contract.findUnique.mockResolvedValue(contract);
+
+  await expect(initializeContractPayment({
+    contractId,
+    employerId,
+    idempotencyKey: 'unsafe-abandoned-retry',
+  })).rejects.toMatchObject({ status: 409 });
+
+  mockPrisma.contract.findFirst.mockResolvedValue(paymentStatusContract({ paymentRecord: abandonedPayment }));
+  const status = await getEmployerContractPaymentStatus({ contractId, employerId, providerReference });
+  expect(status.payment.locallyAbandoned).toBe(true);
+  expect(status.retryEligible).toBe(false);
+  expect(status.message).toMatch(/outcome is still unconfirmed/i);
 });
 
 test('employer status reports verified successful provider transactions and never exposes checkout URLs', async () => {

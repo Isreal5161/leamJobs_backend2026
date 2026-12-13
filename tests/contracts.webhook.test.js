@@ -738,17 +738,37 @@ test('additive webhook verifies employer total but funds only the project amount
 });
 
 test.each([
-  ['wrong payment reference', { tx_ref: 'different-reference' }, 503],
-  ['wrong amount', { amount: 99999, currency: 'NGN' }, 422],
-  ['wrong currency', { amount: 100000, currency: 'USD' }, 422],
-])('%s webhook is rejected without funding escrow', async (_label, providerData, status) => {
+ ['wrong payment reference', { tx_ref: 'different-reference' }, false],
+ ['wrong amount', { amount: 99999, currency: 'NGN' }, true],
+ ['wrong currency', { amount: 100000, currency: 'USD' }, true],
+])('%s webhook is reconciled without funding escrow', async (_label, providerData, verifiedMismatch) => {
   global.fetch = jest.fn().mockResolvedValue({
     ok: true,
     json: async () => ({ status: 'success', data: { id: 987654, tx_ref: providerReference, status: 'successful', ...providerData } }),
   });
   const payload = _label === 'wrong payment reference' ? webhookPayload(providerData) : webhookPayload();
-  await expect(handleFlutterwaveWebhook({ payload })).rejects.toMatchObject({ status });
+  if (!verifiedMismatch) {
+    await expect(handleFlutterwaveWebhook({ payload })).rejects.toMatchObject({ status: 503 });
+    expect(webhookEvents.get('webhook-event-1').processedAt).toBeNull();
+  } else {
+    const result = await handleFlutterwaveWebhook({ payload });
+    expect(result.result).toMatchObject({
+      manualReviewRequired: true,
+      payment: {
+        status: 'SUCCESSFUL',
+      },
+    });
+    expect(mockPrisma.payment.update).toHaveBeenCalledWith(expect.objectContaining({
+      data: expect.objectContaining({
+        status: 'SUCCESSFUL',
+        metadata: expect.objectContaining({
+          manualReviewRequired: true,
+          manualReviewReason: 'PROVIDER_SUCCESS_DETAILS_MISMATCH',
+        }),
+      }),
+    }));
+    expect(webhookEvents.get('webhook-event-1').processedAt).toBeTruthy();
+  }
   expect(mockPrisma.escrow.update).not.toHaveBeenCalled();
-  expect(mockPrisma.payment.update).not.toHaveBeenCalled();
-  expect(webhookEvents.get('webhook-event-1').processedAt).toBeNull();
+  expect(mockPrisma.financialLedgerEntry.createMany).not.toHaveBeenCalled();
 });

@@ -164,12 +164,32 @@ test('exposes multiple Flutterwave success details without exposing payment meta
 test('exposes safe reconciliation and webhook diagnostics to payment administrators', async () => {
   mockPrisma.payment.findMany.mockResolvedValue([{
     ...payment(),
-    status: 'PROCESSING',
+    status: 'FAILED',
     metadata: {
+      localResolution: 'CHECKOUT_ABANDONED',
       providerStatus: 'pending',
       reconciliationLastCheckedAt: '2026-09-10T12:05:00.000Z',
       reconciliationAttemptCount: 3,
       verificationFailure: 'provider_timeout',
+      verificationMismatch: {
+        reason: 'AMOUNT_MISMATCH',
+        providerReference: 'leamjobs_payment_1',
+        transactionId: '123456',
+        expectedAmount: '100.00',
+        actualAmount: '99.00',
+        expectedCurrency: 'NGN',
+        actualCurrency: 'NGN',
+        rawProviderBody: 'do-not-return',
+      },
+      reconciliationLastError: {
+        category: 'FLUTTERWAVE_REQUEST_ERROR',
+        httpStatus: 503,
+        providerStatus: 'error',
+        providerCode: 'FLW_TIMEOUT',
+        outcomeUnknown: true,
+        recordedAt: '2026-09-10T12:05:00.000Z',
+        rawResponse: 'do-not-return',
+      },
       rawProviderResponse: { secret: 'must-not-be-exposed' },
     },
   }]);
@@ -194,6 +214,24 @@ test('exposes safe reconciliation and webhook diagnostics to payment administrat
     lastVerificationAt: '2026-09-10T12:05:00.000Z',
     reconciliationAttemptCount: 3,
     failureReason: 'provider_timeout',
+    locallyAbandoned: true,
+    verificationMismatches: [{
+      reason: 'AMOUNT_MISMATCH',
+      providerReference: 'leamjobs_payment_1',
+      transactionId: '123456',
+      expectedAmount: '100.00',
+      actualAmount: '99.00',
+      expectedCurrency: 'NGN',
+      actualCurrency: 'NGN',
+    }],
+    reconciliationLastError: {
+      category: 'FLUTTERWAVE_REQUEST_ERROR',
+      httpStatus: 503,
+      providerStatus: 'error',
+      providerCode: 'FLW_TIMEOUT',
+      outcomeUnknown: true,
+      recordedAt: '2026-09-10T12:05:00.000Z',
+    },
     webhookHistory: [{
       eventType: 'charge.completed',
       transactionId: '123456',
@@ -202,6 +240,7 @@ test('exposes safe reconciliation and webhook diagnostics to payment administrat
     }],
   });
   expect(JSON.stringify(response.body.data.items[0])).not.toContain('must-not-be-exposed');
+  expect(JSON.stringify(response.body.data.items[0])).not.toContain('do-not-return');
 });
 
 test('supports cursor pagination and empty results', async () => {

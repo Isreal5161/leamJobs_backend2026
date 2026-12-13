@@ -495,7 +495,7 @@ test('late successful Flutterwave webhook after local checkout abandonment is re
   expect(currentPaymentStatus).toBe('SUCCESSFUL');
   expect(currentSubscriptionStatus).toBe('CANCELLED');
   expect(currentPaymentMetadata).toMatchObject({
-    localResolution: 'CHECKOUT_ABANDONED',
+    localResolution: null,
     manualReviewRequired: true,
     manualReviewReason: 'PAYMENT_CONFIRMED_AFTER_SUBSCRIPTION_CANCELLATION',
   });

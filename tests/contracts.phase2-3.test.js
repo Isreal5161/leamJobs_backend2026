@@ -243,11 +243,13 @@ test('verified funding activates a pending freelance contract and starts work', 
   expect(result.payment.status).toBe('SUCCESSFUL');
 });
 
-test('wrong provider amount does not fund escrow', async () => {
+test('wrong provider amount is recorded for review without funding escrow', async () => {
   mockPrisma.contract.findFirst.mockResolvedValue({ ...contract(), freelanceDetails: { ...contract().freelanceDetails, escrow: { ...contract().freelanceDetails.escrow, payments: [payment()] } } });
   mockPrisma.payment.findUnique.mockResolvedValue(payment());
   verifyFlutterwaveTransaction.mockResolvedValue({ id: 987654, tx_ref: providerReference, amount: 1, currency: 'NGN', status: 'successful' });
-  await expect(verifyContractPayment({ contractId, employerId, providerReference, transactionId: '987654' })).rejects.toMatchObject({ status: 422 });
+  const result = await verifyContractPayment({ contractId, employerId, providerReference, transactionId: '987654' });
+  expect(result.manualReviewRequired).toBe(true);
+  expect(result.payment.status).toBe('SUCCESSFUL');
   expect(mockPrisma.escrow.update).not.toHaveBeenCalled();
 });
 

@@ -1,6 +1,10 @@
 import { prisma } from '../config/database.js';
 import { reconcileFlutterwaveContractReturn } from './contractPayment.service.js';
 import { verifySeekerSubscriptionPayment } from './seekerSubscription.service.js';
+import {
+  sanitizePaymentVerificationMismatches,
+  sanitizeSafeReconciliationError,
+} from '../utils/paymentReconciliationDiagnostics.js';
 
 export class AdminPaymentReconciliationError extends Error {
   constructor(message, status = 400) {
@@ -75,6 +79,8 @@ const mapPayment = (payment, webhookHistory = []) => {
     additionalProviderTransactionIds: Array.isArray(payment.metadata?.additionalProviderTransactionIds)
       ? payment.metadata.additionalProviderTransactionIds.filter((id) => typeof id === 'string' && /^\d+$/.test(id))
       : [],
+    verificationMismatches: sanitizePaymentVerificationMismatches(payment.metadata),
+    reconciliationLastError: sanitizeSafeReconciliationError(payment.metadata?.reconciliationLastError),
     providerStatus: typeof providerStatus === 'string' && /^[a-z_]{1,30}$/i.test(providerStatus)
       ? providerStatus
       : null,

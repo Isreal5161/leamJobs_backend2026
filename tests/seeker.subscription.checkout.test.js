@@ -514,7 +514,7 @@ test('checkout uses the supplied idempotency key to reuse one same-user same-pla
   expect(initializePaystackPayment).not.toHaveBeenCalled();
 });
 
-test('new subscription checkout is blocked while an earlier payment may still succeed', async () => {
+test('new subscription checkout is blocked while an earlier payment may still succeed, including legacy abandoned failures', async () => {
   mockPrisma.payment.findFirst.mockResolvedValue(null);
   mockPrisma.payment.findMany.mockResolvedValue([{ id: 'previous-payment' }]);
 
@@ -528,6 +528,14 @@ test('new subscription checkout is blocked while an earlier payment may still su
   expect(mockPrisma.subscription.create).not.toHaveBeenCalled();
   expect(mockPrisma.payment.create).not.toHaveBeenCalled();
   expect(initializeFlutterwavePayment).not.toHaveBeenCalled();
+  expect(mockPrisma.payment.findMany).toHaveBeenCalledWith(expect.objectContaining({
+    where: expect.objectContaining({
+      OR: expect.arrayContaining([{
+        status: 'FAILED',
+        metadata: { path: ['localResolution'], equals: 'CHECKOUT_ABANDONED' },
+      }]),
+    }),
+  }));
 });
 
 test('idempotency key cannot be reused by another user or for a different plan', async () => {
@@ -584,7 +592,7 @@ test('scheduled subscription reconciliation selects bounded pending and terminal
   }));
 });
 
-test('scheduled reconciliation closes an abandoned subscription checkout only after the settlement grace period', async () => {
+test('scheduled reconciliation keeps an abandoned subscription checkout unresolved when no provider transaction exists', async () => {
   const now = new Date();
   const abandonedCandidate = pendingPayment({
     createdAt: new Date(now.getTime() - (24 * 60 * 60 * 1000) - (16 * 60 * 1000)),
@@ -609,23 +617,15 @@ test('scheduled reconciliation closes an abandoned subscription checkout only af
   expect(mockPrisma.payment.updateMany).toHaveBeenCalledWith(expect.objectContaining({
     where: expect.objectContaining({ id: 'payment-1', status: 'PENDING' }),
     data: expect.objectContaining({
-      status: 'FAILED',
+      status: 'PROCESSING',
       metadata: expect.objectContaining({
         localResolution: 'CHECKOUT_ABANDONED',
-        verificationFailure: 'checkout_abandoned_after_reconciliation_window',
+        localResolutionReason: 'checkout_expired_without_provider_transaction',
       }),
     }),
   }));
-  expect(mockPrisma.subscription.updateMany).toHaveBeenCalledWith(expect.objectContaining({
-    where: { id: 'sub-1', userId: seekerId, status: 'PENDING' },
-    data: expect.objectContaining({ status: 'CANCELLED', cancellationReason: 'CHECKOUT_ABANDONED' }),
-  }));
-  expect(mockPrisma.subscriptionEvent.create).toHaveBeenCalledWith(expect.objectContaining({
-    data: expect.objectContaining({
-      eventType: 'CANCELLED',
-      metadata: expect.objectContaining({ providerConfirmed: false }),
-    }),
-  }));
+  expect(mockPrisma.subscription.updateMany).not.toHaveBeenCalled();
+  expect(mockPrisma.subscriptionEvent.create).not.toHaveBeenCalled();
   expect(verifyFlutterwaveTransaction).not.toHaveBeenCalled();
 });
 
@@ -813,15 +813,15 @@ test('stored transaction ID mismatch is rejected before provider verification', 
 });
 
 test.each([
-  ['amount', { amount: 50 }],
-  ['currency', { currency: 'USD' }],
-  ['reference', { tx_ref: 'another-payment-reference' }],
-  ['provider transaction ID', { id: 456 }],
-  ['customer email', { customer: { email: 'other@example.com' } }],
-  ['plan metadata', { meta: { userId: seekerId, planId: '55555555-5555-4555-8555-555555555555', subscriptionId: 'sub-1' } }],
-  ['user metadata', { meta: { userId: adminId, planId, subscriptionId: 'sub-1' } }],
-  ['subscription metadata', { meta: { userId: seekerId, planId, subscriptionId: 'other-subscription' } }],
-])('rejects Flutterwave %s mismatch without activating subscription', async (_label, providerOverrides) => {
+  ['amount', { amount: 50 }, true],
+  ['currency', { currency: 'USD' }, true],
+  ['reference', { tx_ref: 'another-payment-reference' }, false],
+  ['provider transaction ID', { id: 456 }, false],
+  ['customer email', { customer: { email: 'other@example.com' } }, true],
+  ['plan metadata', { meta: { userId: seekerId, planId: '55555555-5555-4555-8555-555555555555', subscriptionId: 'sub-1' } }, true],
+  ['user metadata', { meta: { userId: adminId, planId, subscriptionId: 'sub-1' } }, true],
+  ['subscription metadata', { meta: { userId: seekerId, planId, subscriptionId: 'other-subscription' } }, true],
+])('records successful Flutterwave %s mismatch for review without activating subscription', async (_label, providerOverrides, verifiedSuccessMismatch) => {
   const pending = pendingPayment();
   mockPrisma.payment.findFirst.mockResolvedValue(pending);
   mockPrisma.payment.findUnique.mockResolvedValue(pending);
@@ -841,7 +841,20 @@ test.each([
     .set('Authorization', `Bearer ${token('SEEKER', seekerId)}`)
     .send({ providerReference: paymentProviderRef, transactionId: '123' });
 
-  expect(response.status).toBe(422);
+  expect(response.status).toBe(verifiedSuccessMismatch ? 200 : 422);
+  if (verifiedSuccessMismatch) {
+    expect(mockPrisma.payment.updateMany).toHaveBeenCalledWith(expect.objectContaining({
+      data: expect.objectContaining({
+        status: 'SUCCESSFUL',
+        metadata: expect.objectContaining({
+          manualReviewRequired: true,
+          verificationMismatch: expect.objectContaining({ transactionId: '123' }),
+        }),
+      }),
+    }));
+    expect(response.body.data.payment).not.toHaveProperty('verificationMismatch');
+    expect(response.body.data.payment).not.toHaveProperty('verificationMismatches');
+  }
   expect(mockPrisma.subscription.updateMany).not.toHaveBeenCalledWith(expect.objectContaining({
     data: expect.objectContaining({ status: 'ACTIVE' }),
   }));
