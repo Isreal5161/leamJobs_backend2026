@@ -64,6 +64,17 @@ const getSubscriptionReconciliationRetryDelay = (
   );
 };
 
+const subscriptionPaymentNextRetryAt = (metadata, now = Date.now()) => {
+  const scheduledAt = Date.parse(metadata?.reconciliationNextRetryAt);
+  if (!Number.isFinite(scheduledAt)) return Number.NaN;
+  const lastAttemptAt = Date.parse(
+    metadata?.reconciliationLastAttemptAt ?? metadata?.reconciliationLastCheckedAt,
+  );
+  const retryCeiling = (Number.isFinite(lastAttemptAt) ? lastAttemptAt : now)
+    + SUBSCRIPTION_RECONCILIATION_MAX_RETRY_AFTER_MS;
+  return Math.min(scheduledAt, retryCeiling);
+};
+
 const classifySubscriptionReconciliationError = (error) => {
   const status = Number.isInteger(error?.originalHttpStatus) ? error.originalHttpStatus : error?.status;
   if (status === 401 || status === 403 || (status >= 400 && status < 500 && status !== 408 && status !== 429)) {
@@ -261,14 +272,14 @@ const recordSubscriptionPaymentReconciliationAttempt = async (
   });
   if (!current || !isReconciliationEligiblePayment(current)) return false;
   if (!forcePaused && current.metadata?.reconciliationAutoPaused === true) return false;
+  const now = new Date();
   const leaseUntil = Date.parse(current.metadata?.reconciliationLeaseUntil);
-  if (Number.isFinite(leaseUntil) && leaseUntil > Date.now()) return false;
-  const nextRetryAt = Date.parse(current.metadata?.reconciliationNextRetryAt);
-  if (!force && Number.isFinite(nextRetryAt) && nextRetryAt > Date.now()) return false;
+  if (Number.isFinite(leaseUntil) && leaseUntil > now.getTime()) return false;
+  const nextRetryAt = subscriptionPaymentNextRetryAt(current.metadata, now.getTime());
+  if (!force && Number.isFinite(nextRetryAt) && nextRetryAt > now.getTime()) return false;
   const attempt = Number.isSafeInteger(current.metadata?.reconciliationAttemptCount)
     ? current.metadata.reconciliationAttemptCount + 1
     : 1;
-  const now = new Date();
   const shouldNormalizeLegacyTerminal = normalizeLegacyTerminal
     && isUnresolvedAbandonedTerminalPayment(current);
   const metadata = {
@@ -507,10 +518,8 @@ const getFlutterwaveTransactionsForSubscriptionPayment = async (payment, now = n
   try {
     byReference = await getFlutterwaveTransactionByReference(payment.providerReference);
   } catch (error) {
-    const status = error?.originalHttpStatus;
-    const endpointUnavailable = [404, 405, 501].includes(status)
-      || /(?:route|endpoint).*(?:not found|unsupported|not supported)/i.test(error?.providerMessage ?? '')
-      || /(?:no|not).*(?:transaction|record).*(?:found|available)/i.test(error?.providerMessage ?? '');
+    const endpointUnavailable = error?.referenceEndpointUnavailable === true
+      || error?.transactionNotFound === true;
     if (!endpointUnavailable) throw error;
   }
   if (byReference && !Array.isArray(byReference.transactions)) {
@@ -758,7 +767,7 @@ export const initializeSeekerSubscriptionCheckout = async ({ userId, planId, ide
   for (const abandonedPayment of abandonedPayments) {
     if (!isFlutterwaveCheckoutExpired(abandonedPayment)) continue;
     if (isSafelyResolvedAbandonedPayment(abandonedPayment)) continue;
-    const nextRetryAt = Date.parse(abandonedPayment.metadata?.reconciliationNextRetryAt);
+    const nextRetryAt = subscriptionPaymentNextRetryAt(abandonedPayment.metadata);
     if (Number.isFinite(nextRetryAt) && nextRetryAt > Date.now()) {
       throw new SeekerSubscriptionError(
         'The previous checkout is still being reconciled. Please wait for confirmation before starting another payment.',
@@ -2156,7 +2165,7 @@ export const processPendingSeekerSubscriptionReconciliation = async ({ batchSize
   let processed = 0;
   const candidates = reconciliationPayments
     .filter((payment) => {
-      const nextAttempt = Date.parse(payment.metadata?.reconciliationNextRetryAt);
+      const nextAttempt = subscriptionPaymentNextRetryAt(payment.metadata, now.getTime());
       if (payment.metadata?.reconciliationAutoPaused === true) return false;
       if (Number.isFinite(nextAttempt) && nextAttempt > now.getTime()) return false;
       return Boolean(payment.transactionId)

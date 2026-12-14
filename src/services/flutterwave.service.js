@@ -21,6 +21,8 @@ export class FlutterwaveRequestError extends Error {
     providerCode,
     providerMessage,
     retryAfterMs,
+    transactionNotFound = false,
+    referenceEndpointUnavailable = false,
   } = {}) {
     super(message);
     this.name = 'FlutterwaveRequestError';
@@ -31,6 +33,8 @@ export class FlutterwaveRequestError extends Error {
     if (providerCode !== undefined) this.providerCode = providerCode;
     this.providerMessage = sanitizeFlutterwaveProviderMessage(providerMessage);
     if (Number.isSafeInteger(retryAfterMs) && retryAfterMs >= 0) this.retryAfterMs = retryAfterMs;
+    this.transactionNotFound = transactionNotFound;
+    this.referenceEndpointUnavailable = referenceEndpointUnavailable;
   }
 }
 
@@ -63,6 +67,26 @@ const safeProviderCode = (value) => (
   typeof value === 'string' && /^[A-Z][A-Z_]{0,63}$/.test(value) ? value : undefined
 );
 
+const isTransactionNotFoundResponse = (response, payload) => (
+  payload?.status === 'error'
+  && payload?.data === null
+  && typeof payload?.message === 'string'
+  && /^no transaction was found for this id\.?$/i.test(payload.message.trim())
+  && response.status !== 401
+  && response.status !== 403
+  && response.status !== 408
+  && response.status !== 429
+  && response.status < 500
+);
+
+const isReferenceEndpointUnavailableResponse = (response, payload) => (
+  [404, 405, 501].includes(response.status)
+  && payload?.status === 'error'
+  && payload?.data === null
+  && typeof payload?.message === 'string'
+  && /(?:route|endpoint|method).*(?:not found|unsupported|not supported)/i.test(payload.message)
+);
+
 const parseRetryAfter = (value, now = Date.now()) => {
   if (typeof value !== 'string' || !value.trim()) return undefined;
   const seconds = Number(value);
@@ -82,14 +106,18 @@ export const isFlutterwaveConfigured = () => Boolean(env.FLUTTERWAVE_SECRET_KEY)
 
 const requestFlutterwave = async (path, options = {}) => {
   requireSecretKey();
+  const { timeoutMs, ...requestOptions } = options;
   let response;
   try {
     response = await fetch(`${env.FLUTTERWAVE_BASE_URL}${path}`, {
-      ...options,
+      ...requestOptions,
+      ...(Number.isInteger(timeoutMs) && timeoutMs > 0
+        ? { signal: AbortSignal.timeout(timeoutMs) }
+        : {}),
       headers: {
         Authorization: `Bearer ${env.FLUTTERWAVE_SECRET_KEY}`,
         'Content-Type': 'application/json',
-        ...(options.headers ?? {}),
+        ...(requestOptions.headers ?? {}),
       },
     });
   } catch {
@@ -100,7 +128,9 @@ const requestFlutterwave = async (path, options = {}) => {
   try {
     payload = await response.json();
   } catch {
-    if (response.ok) throw new FlutterwaveRequestError('Flutterwave returned an invalid response', { outcomeUnknown: true });
+    if (response.ok) {
+      throw new FlutterwaveRequestError('Flutterwave returned an invalid response', { outcomeUnknown: true });
+    }
     payload = null;
   }
   if (!response.ok || payload?.status === 'error') {
@@ -125,6 +155,8 @@ const requestFlutterwave = async (path, options = {}) => {
       providerCode: safeProviderCode(payload?.code),
       providerMessage: payload?.message,
       retryAfterMs: parseRetryAfter(response.headers?.get?.('retry-after')),
+      transactionNotFound: isTransactionNotFoundResponse(response, payload),
+      referenceEndpointUnavailable: isReferenceEndpointUnavailableResponse(response, payload),
       },
     );
   }
@@ -157,29 +189,52 @@ export const verifyFlutterwaveTransaction = async (transactionId) => {
   if (!transactionId || !/^\d+$/.test(String(transactionId))) {
     throw new FlutterwaveRequestError('A valid Flutterwave transaction ID is required');
   }
-  const payload = await requestFlutterwave(`/transactions/${encodeURIComponent(transactionId)}/verify`, { method: 'GET' });
-  if (!payload?.data) throw new FlutterwaveRequestError('Flutterwave returned no transaction data');
+  const payload = await requestFlutterwave(`/transactions/${encodeURIComponent(transactionId)}/verify`, {
+    method: 'GET',
+    timeoutMs: 15_000,
+  });
+  if (!payload?.data || typeof payload.data !== 'object' || Array.isArray(payload.data)) {
+    throw new FlutterwaveRequestError('Flutterwave returned no valid transaction data', { outcomeUnknown: true });
+  }
   return payload.data;
 };
 
 export const getFlutterwaveTransactionsByReference = async ({ txRef, from, to, page = 1 }) => {
+  const validDate = (value) => (
+    typeof value === 'string'
+    && /^\d{4}-\d{2}-\d{2}$/.test(value)
+    && Number.isFinite(Date.parse(`${value}T00:00:00.000Z`))
+    && new Date(`${value}T00:00:00.000Z`).toISOString().slice(0, 10) === value
+  );
   if (typeof txRef !== 'string' || !txRef.trim()
-    || !/^\d{4}-\d{2}-\d{2}$/.test(from)
-    || !/^\d{4}-\d{2}-\d{2}$/.test(to)
+    || !validDate(from)
+    || !validDate(to)
+    || Date.parse(`${to}T00:00:00.000Z`) < Date.parse(`${from}T00:00:00.000Z`)
+    || Date.parse(`${to}T00:00:00.000Z`) - Date.parse(`${from}T00:00:00.000Z`) > 30 * 24 * 60 * 60 * 1000
     || !Number.isInteger(page) || page < 1) {
-    throw new FlutterwaveRequestError('A valid Flutterwave transaction reference and date range are required', { status: 422 });
+    throw new FlutterwaveRequestError('A valid Flutterwave transaction reference and maximum 31-day date range are required', { status: 422 });
   }
   const query = new URLSearchParams({ from, to, tx_ref: txRef, page: String(page) });
-  const payload = await requestFlutterwave(`/transactions?${query.toString()}`, { method: 'GET' });
+  const payload = await requestFlutterwave(`/transactions?${query.toString()}`, {
+    method: 'GET',
+    timeoutMs: 15_000,
+  });
   if (!payload || payload.status !== 'success' || !Array.isArray(payload.data)) {
-    throw new FlutterwaveRequestError('Flutterwave returned an invalid transaction list');
+    throw new FlutterwaveRequestError('Flutterwave returned an invalid transaction list', { outcomeUnknown: true });
   }
   const totalPages = payload.meta?.page_info?.total_pages;
-  if (totalPages !== undefined && (!Number.isInteger(totalPages) || totalPages < 0)) {
-    throw new FlutterwaveRequestError('Flutterwave returned invalid transaction pagination');
+  if (!Number.isInteger(totalPages) || totalPages < 0) {
+    throw new FlutterwaveRequestError('Flutterwave returned invalid transaction pagination', { outcomeUnknown: true });
   }
   if (payload.data.length && totalPages === 0) {
-    throw new FlutterwaveRequestError('Flutterwave returned inconsistent transaction pagination');
+    throw new FlutterwaveRequestError('Flutterwave returned inconsistent transaction pagination', { outcomeUnknown: true });
+  }
+  for (const transaction of payload.data) {
+    const id = String(transaction?.id ?? transaction?.transaction_id ?? '');
+    const reference = String(transaction?.tx_ref ?? transaction?.reference ?? '');
+    if (!/^\d{1,32}$/.test(id) || reference !== txRef) {
+      throw new FlutterwaveRequestError('Flutterwave returned an invalid transaction list entry', { outcomeUnknown: true });
+    }
   }
   return {
     transactions: payload.data,
@@ -192,15 +247,21 @@ export const getFlutterwaveTransactionByReference = async (txRef) => {
     throw new FlutterwaveRequestError('A valid Flutterwave transaction reference is required', { status: 422 });
   }
   const query = new URLSearchParams({ tx_ref: txRef });
-  const payload = await requestFlutterwave(`/transactions/verify_by_reference?${query.toString()}`, { method: 'GET' });
+  const payload = await requestFlutterwave(`/transactions/verify_by_reference?${query.toString()}`, {
+    method: 'GET',
+    timeoutMs: 15_000,
+  });
   if (!payload || typeof payload !== 'object' || payload.status !== 'success') {
     throw new FlutterwaveRequestError('Flutterwave returned an invalid reference lookup response', { outcomeUnknown: true });
   }
   const data = payload?.data;
   if (Array.isArray(data)) {
     const totalPages = payload.meta?.page_info?.total_pages;
-    if (totalPages !== undefined && (!Number.isInteger(totalPages) || totalPages < 0)) {
+    if (!Number.isInteger(totalPages) || totalPages < 0) {
       throw new FlutterwaveRequestError('Flutterwave returned invalid reference lookup pagination', { outcomeUnknown: true });
+    }
+    if (totalPages !== undefined && totalPages > 1) {
+      throw new FlutterwaveRequestError('Flutterwave returned an incomplete paginated reference lookup', { outcomeUnknown: true });
     }
     if (data.length && totalPages === 0) {
       throw new FlutterwaveRequestError('Flutterwave returned inconsistent reference lookup pagination', { outcomeUnknown: true });

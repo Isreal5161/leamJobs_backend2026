@@ -281,7 +281,7 @@ beforeEach(() => {
   initializeFlutterwavePayment.mockImplementation(async ({ txRef }) => ({ checkoutUrl: 'https://checkout.test', providerReference: txRef }));
   getFlutterwaveTransactionByReference.mockRejectedValue(Object.assign(
     new Error('reference endpoint not supported'),
-    { originalHttpStatus: 404 },
+    { originalHttpStatus: 404, referenceEndpointUnavailable: true },
   ));
   getFlutterwaveTransactionByReference.mockResolvedValue({ transactions: [], totalPages: 0 });
   getFlutterwaveTransactionsByReference.mockResolvedValue({ transactions: [], totalPages: 1 });
@@ -1505,7 +1505,14 @@ test('checkout expiry alone does not make a contract payment retryable during th
 });
 
 test('scheduled reconciliation resolves an expired checkout after an authoritative empty lookup', async () => {
-  getFlutterwaveTransactionByReference.mockResolvedValueOnce({ transactions: [], totalPages: 0 });
+  getFlutterwaveTransactionByReference.mockRejectedValueOnce(Object.assign(
+    new Error('No transaction was found for this id'),
+    {
+      originalHttpStatus: 400,
+      providerMessage: 'No transaction was found for this id',
+      transactionNotFound: true,
+    },
+  ));
   const now = new Date();
   const expiredPayment = payment({
     createdAt: new Date(now.getTime() - (24 * 60 * 60 * 1000) - (6 * 60 * 1000)),
@@ -1513,6 +1520,9 @@ test('scheduled reconciliation resolves an expired checkout after an authoritati
       contractId,
       checkoutUrl: 'https://checkout.test',
       checkoutExpiresAt: new Date(now.getTime() - (23 * 60 * 60 * 1000)).toISOString(),
+      reconciliationAttemptCount: 1,
+      reconciliationLastAttemptAt: new Date(now.getTime() - 2 * 60 * 60 * 1000).toISOString(),
+      reconciliationNextRetryAt: new Date(now.getTime() + 4 * 60 * 60 * 1000).toISOString(),
     },
   });
   storedPayment = expiredPayment;
@@ -1537,6 +1547,7 @@ test('scheduled reconciliation resolves an expired checkout after an authoritati
 
   expect(result).toEqual({ examined: 1, reconciled: 1, pending: 0, failed: 0 });
   expect(getFlutterwaveTransactionByReference).toHaveBeenCalledWith(providerReference);
+  expect(getFlutterwaveTransactionsByReference).toHaveBeenCalled();
   expect(mockPrisma.payment.update).toHaveBeenCalledWith(expect.objectContaining({
     data: expect.objectContaining({
       status: 'FAILED',

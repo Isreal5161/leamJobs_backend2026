@@ -123,6 +123,17 @@ const reconciliationRetryDelay = (attempt, retryAfterMs = 0, longTerm = false) =
   return Math.max(exponentialDelay, providerDelay);
 };
 
+const contractPaymentNextRetryAt = (metadata, now = Date.now()) => {
+  const scheduledAt = Date.parse(metadata?.reconciliationNextRetryAt);
+  if (!Number.isFinite(scheduledAt)) return Number.NaN;
+  const lastAttemptAt = Date.parse(
+    metadata?.reconciliationLastAttemptAt ?? metadata?.reconciliationLastCheckedAt,
+  );
+  const retryCeiling = (Number.isFinite(lastAttemptAt) ? lastAttemptAt : now)
+    + PAYMENT_RECONCILIATION_MAX_RETRY_AFTER_MS;
+  return Math.min(scheduledAt, retryCeiling);
+};
+
 const classifyContractReconciliationError = (error) => {
   const status = Number.isInteger(error?.originalHttpStatus) ? error.originalHttpStatus : error?.status;
   if (status === 401 || status === 403 || (status >= 400 && status < 500 && status !== 408 && status !== 429)) return 'DETERMINISTIC';
@@ -1519,7 +1530,7 @@ const recordContractPaymentReconciliationAttempt = async (payment) => {
         && !isAbandonedTerminalPayment(current))) return false;
     const now = new Date();
     const leaseUntil = Date.parse(current.metadata?.reconciliationLeaseUntil);
-    const nextRetryAt = Date.parse(current.metadata?.reconciliationNextRetryAt);
+    const nextRetryAt = contractPaymentNextRetryAt(current.metadata, now.getTime());
     if (current.metadata?.reconciliationAutoPaused === true
       || (Number.isFinite(leaseUntil) && leaseUntil > now.getTime())
       || (Number.isFinite(nextRetryAt) && nextRetryAt > now.getTime())) return false;
@@ -1633,9 +1644,8 @@ const reconcileFlutterwavePaymentByReference = async ({
     try {
       byReference = await getFlutterwaveTransactionByReference(providerReference);
     } catch (error) {
-      const endpointUnavailable = [404, 405, 501].includes(error?.originalHttpStatus)
-        || /(?:route|endpoint).*(?:not found|unsupported|not supported)/i.test(error?.providerMessage ?? '')
-        || /(?:no|not).*(?:transaction|record).*(?:found|available)/i.test(error?.providerMessage ?? '');
+      const endpointUnavailable = error?.referenceEndpointUnavailable === true
+        || error?.transactionNotFound === true;
       if (!endpointUnavailable) throw error;
     }
 
@@ -2352,7 +2362,7 @@ export const processPendingContractPaymentReconciliation = async ({ batchSize = 
   `;
   const payments = queriedPayments.filter((payment) => {
     const leaseUntil = Date.parse(payment.metadata?.reconciliationLeaseUntil);
-    const nextRetryAt = Date.parse(payment.metadata?.reconciliationNextRetryAt);
+    const nextRetryAt = contractPaymentNextRetryAt(payment.metadata, now.getTime());
     return payment.metadata?.reconciliationAutoPaused !== true
       && (!Number.isFinite(leaseUntil) || leaseUntil <= now.getTime())
       && (!Number.isFinite(nextRetryAt) || nextRetryAt <= now.getTime());

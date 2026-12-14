@@ -80,7 +80,7 @@ test('lists Flutterwave transactions by reference with the supplied date range a
   expect(requestUrl.searchParams.get('page')).toBe('2');
 });
 
-test('accepts empty transaction search results with zero pages or missing page metadata', async () => {
+test('accepts valid empty transaction search results with zero pages', async () => {
   fetchMock.mockResolvedValueOnce(response({ status: 'success', data: [], meta: { page_info: { total_pages: 0 } } }));
   await expect(getFlutterwaveTransactionsByReference({
     txRef: 'subscription-ref',
@@ -98,13 +98,15 @@ test('accepts empty transaction search results with zero pages or missing page m
     from: '2026-12-01',
     to: '2026-12-14',
   })).resolves.toEqual({ transactions: [], totalPages: 1 });
+});
 
-  fetchMock.mockResolvedValueOnce(response({ status: 'success', data: [] }));
+test('rejects empty transaction lists without pagination metadata as incomplete', async () => {
+  fetchMock.mockResolvedValue(response({ status: 'success', data: [] }));
   await expect(getFlutterwaveTransactionsByReference({
     txRef: 'subscription-ref',
     from: '2026-12-01',
     to: '2026-12-14',
-  })).resolves.toEqual({ transactions: [], totalPages: 0 });
+  })).rejects.toMatchObject({ name: 'FlutterwaveRequestError', outcomeUnknown: true });
 });
 
 test('rejects transaction rows paired with zero pages as inconsistent provider data', async () => {
@@ -118,6 +120,45 @@ test('rejects transaction rows paired with zero pages as inconsistent provider d
     from: '2026-12-01',
     to: '2026-12-14',
   })).rejects.toMatchObject({ name: 'FlutterwaveRequestError' });
+});
+
+test.each([
+  ['over 31 days', '2026-01-01', '2026-02-01'],
+  ['invalid calendar date', '2026-02-30', '2026-03-01'],
+  ['reversed dates', '2026-02-02', '2026-02-01'],
+])('rejects transaction searches with %s', async (_label, from, to) => {
+  await expect(getFlutterwaveTransactionsByReference({
+    txRef: 'subscription-ref',
+    from,
+    to,
+  })).rejects.toMatchObject({ name: 'FlutterwaveRequestError', status: 422 });
+  expect(fetchMock).not.toHaveBeenCalled();
+});
+
+test('accepts a transaction search spanning exactly 31 calendar days', async () => {
+  fetchMock.mockResolvedValue(response({ status: 'success', data: [], meta: { page_info: { total_pages: 0 } } }));
+
+  await expect(getFlutterwaveTransactionsByReference({
+    txRef: 'subscription-ref',
+    from: '2026-01-01',
+    to: '2026-01-31',
+  })).resolves.toEqual({ transactions: [], totalPages: 0 });
+});
+
+test.each([
+  ['missing transaction id', { id: null, tx_ref: 'subscription-ref' }],
+  ['wrong transaction reference', { id: 12345, tx_ref: 'another-ref' }],
+])('rejects list entries with %s', async (_label, transaction) => {
+  fetchMock.mockResolvedValue(response({
+    status: 'success',
+    data: [transaction],
+    meta: { page_info: { total_pages: 1 } },
+  }));
+  await expect(getFlutterwaveTransactionsByReference({
+    txRef: 'subscription-ref',
+    from: '2026-12-01',
+    to: '2026-12-14',
+  })).rejects.toMatchObject({ name: 'FlutterwaveRequestError', outcomeUnknown: true });
 });
 
 test('supports exact Flutterwave transaction lookup by reference', async () => {
@@ -136,10 +177,125 @@ test('supports exact Flutterwave transaction lookup by reference', async () => {
 });
 
 test('accepts an explicitly successful empty exact-reference result', async () => {
-  fetchMock.mockResolvedValue(response({ status: 'success', data: [] }));
+  fetchMock.mockResolvedValue(response({
+    status: 'success',
+    data: [],
+    meta: { page_info: { total_pages: 0 } },
+  }));
 
   await expect(getFlutterwaveTransactionByReference('subscription-ref'))
     .resolves.toEqual({ transactions: [], totalPages: 0 });
+});
+
+test('rejects empty exact-reference arrays without pagination metadata as incomplete', async () => {
+  fetchMock.mockResolvedValue(response({ status: 'success', data: [] }));
+
+  await expect(getFlutterwaveTransactionByReference('subscription-ref'))
+    .rejects.toMatchObject({ name: 'FlutterwaveRequestError', outcomeUnknown: true });
+});
+
+test.each([200, 400])('classifies Flutterwave documented transaction-not-found response at HTTP %s', async (httpStatus) => {
+  fetchMock.mockResolvedValue(response({
+    status: 'error',
+    message: 'No transaction was found for this id',
+    data: null,
+  }, httpStatus));
+
+  await expect(getFlutterwaveTransactionByReference('subscription-ref'))
+    .rejects.toMatchObject({
+      name: 'FlutterwaveRequestError',
+      transactionNotFound: true,
+      referenceEndpointUnavailable: false,
+      originalHttpStatus: httpStatus,
+      providerStatus: 'error',
+    });
+});
+
+test('does not classify generic provider 400 responses as transaction-not-found', async () => {
+  fetchMock.mockResolvedValue(response({
+    status: 'error',
+    message: 'Invalid request parameters',
+    data: null,
+  }, 400));
+
+  await expect(getFlutterwaveTransactionByReference('subscription-ref'))
+    .rejects.toMatchObject({
+      name: 'FlutterwaveRequestError',
+      transactionNotFound: false,
+      referenceEndpointUnavailable: false,
+      originalHttpStatus: 400,
+    });
+});
+
+test.each([401, 403, 408, 429, 500, 503])('does not classify HTTP %s as a not-found result', async (httpStatus) => {
+  fetchMock.mockResolvedValue(response({
+    status: 'error',
+    message: 'No transaction was found for this id',
+    data: null,
+  }, httpStatus));
+
+  await expect(getFlutterwaveTransactionByReference('subscription-ref'))
+    .rejects.toMatchObject({
+      name: 'FlutterwaveRequestError',
+      transactionNotFound: false,
+      referenceEndpointUnavailable: false,
+      originalHttpStatus: httpStatus,
+    });
+});
+
+test('classifies an explicitly unavailable reference endpoint separately', async () => {
+  fetchMock.mockResolvedValue(response({
+    status: 'error',
+    message: 'Route not found',
+    data: null,
+  }, 404));
+
+  await expect(getFlutterwaveTransactionByReference('subscription-ref'))
+    .rejects.toMatchObject({
+      name: 'FlutterwaveRequestError',
+      transactionNotFound: false,
+      referenceEndpointUnavailable: true,
+      originalHttpStatus: 404,
+    });
+});
+
+test('does not fall back for an unstructured HTTP 404 response', async () => {
+  fetchMock.mockResolvedValue(response({ message: 'Not found' }, 404));
+
+  await expect(getFlutterwaveTransactionByReference('subscription-ref'))
+    .rejects.toMatchObject({
+      name: 'FlutterwaveRequestError',
+      transactionNotFound: false,
+      referenceEndpointUnavailable: false,
+      originalHttpStatus: 404,
+    });
+});
+
+test('malformed HTTP 200 provider JSON remains an unknown outcome', async () => {
+  const malformedResponse = response(null, 200);
+  malformedResponse.json.mockRejectedValue(new SyntaxError('invalid JSON'));
+  fetchMock.mockResolvedValue(malformedResponse);
+
+  await expect(getFlutterwaveTransactionByReference('subscription-ref'))
+    .rejects.toMatchObject({
+      name: 'FlutterwaveRequestError',
+      outcomeUnknown: true,
+      transactionNotFound: false,
+    });
+});
+
+test('malformed HTTP 400 provider JSON is not classified as transaction-not-found', async () => {
+  const malformedResponse = response(null, 400);
+  malformedResponse.json.mockRejectedValue(new SyntaxError('invalid JSON'));
+  fetchMock.mockResolvedValue(malformedResponse);
+
+  await expect(getFlutterwaveTransactionByReference('subscription-ref'))
+    .rejects.toMatchObject({
+      name: 'FlutterwaveRequestError',
+      outcomeUnknown: false,
+      transactionNotFound: false,
+      originalHttpStatus: 400,
+    });
 });
 
 test.each([
@@ -174,6 +330,14 @@ test('does not treat a network failure as an empty exact-reference result', asyn
 
   await expect(getFlutterwaveTransactionByReference('subscription-ref'))
     .rejects.toMatchObject({ name: 'FlutterwaveRequestError', outcomeUnknown: true });
+});
+
+test('transaction verification lookups have a bounded timeout and timeout errors stay unknown', async () => {
+  fetchMock.mockRejectedValue(new DOMException('The operation timed out', 'TimeoutError'));
+
+  await expect(getFlutterwaveTransactionByReference('subscription-ref'))
+    .rejects.toMatchObject({ name: 'FlutterwaveRequestError', outcomeUnknown: true });
+  expect(fetchMock.mock.calls[0][1].signal).toBeInstanceOf(AbortSignal);
 });
 
 test('preserves bounded provider Retry-After guidance for reconciliation backoff', async () => {
