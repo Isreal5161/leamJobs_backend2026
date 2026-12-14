@@ -374,6 +374,7 @@ export const reconcileAdminFlutterwavePayment = async ({ paymentId, requestId })
         returnFailureState: true,
         recordCancelledPaymentForReview: true,
         forceReferenceLookup: !transactionId,
+        forceReconciliation: true,
       });
     }
   } catch (error) {

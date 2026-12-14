@@ -551,7 +551,10 @@ test('safe retry starts a new checkout only after final empty reconciliation of 
   mockPrisma.payment.findMany
     .mockResolvedValueOnce([oldPayment])
     .mockImplementationOnce(async () => [])
-    .mockImplementationOnce(async () => [{ metadata: currentOldPayment.metadata }]);
+    .mockImplementationOnce(async () => [{
+      status: currentOldPayment.status,
+      metadata: currentOldPayment.metadata,
+    }]);
 
   const response = await request(app)
     .post('/api/seeker/subscriptions/checkout')
@@ -699,6 +702,47 @@ test('scheduled subscription reconciliation selects only due pending Flutterwave
     }),
     take: 30,
   }));
+});
+
+test('scheduler reconciles legacy abandoned terminal subscription payments', async () => {
+  const oldPayment = pendingPayment({
+    status: 'FAILED',
+    createdAt: new Date(Date.now() - 2 * 60 * 60 * 1000),
+    updatedAt: new Date(Date.now() - 2 * 60 * 60 * 1000),
+    metadata: {
+      ...pendingPayment().metadata,
+      localResolution: 'CHECKOUT_ABANDONED',
+      checkoutExpiresAt: new Date(Date.now() - 90 * 60 * 1000).toISOString(),
+    },
+    subscription: {
+      ...pendingPayment().subscription,
+      status: 'FAILED',
+    },
+  });
+  createdPayment = oldPayment;
+  mockPrisma.payment.findFirst.mockResolvedValue(oldPayment);
+  mockPrisma.payment.findUnique.mockImplementation(async () => createdPayment);
+  mockPrisma.payment.findMany
+    .mockResolvedValueOnce([])
+    .mockResolvedValueOnce([oldPayment]);
+  mockPrisma.$queryRaw.mockResolvedValueOnce([{ id: oldPayment.id }]);
+  mockPrisma.payment.updateMany.mockImplementation(async ({ where, data }) => {
+    if (where?.id === createdPayment.id && where.status === createdPayment.status) {
+      createdPayment = { ...createdPayment, ...data, status: data.status ?? createdPayment.status };
+    }
+    return { count: 1 };
+  });
+
+  const result = await processPendingSeekerSubscriptionReconciliation({ now: new Date() });
+
+  expect(result).toMatchObject({ processed: 1, pending: 1, deferred: 0 });
+  expect(getFlutterwaveTransactionByReference).toHaveBeenCalledWith(paymentProviderRef);
+  expect(createdPayment.status).toBe('FAILED');
+  expect(createdPayment.metadata).toMatchObject({
+    localResolution: 'CHECKOUT_ABANDONED',
+    providerLookupResult: 'EMPTY',
+    abandonmentGraceElapsedAt: expect.any(String),
+  });
 });
 
 test('scheduler defers reconciliation until the exponential retry time is due', async () => {

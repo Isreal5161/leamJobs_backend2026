@@ -1548,6 +1548,56 @@ test('scheduled reconciliation resolves an expired checkout after an authoritati
   }));
 });
 
+test('scheduler selects legacy abandoned terminal contract payments for reconciliation', async () => {
+  const now = new Date();
+  const legacyPayment = payment({
+    status: 'FAILED',
+    createdAt: new Date(now.getTime() - 2 * 60 * 60 * 1000),
+    updatedAt: new Date(now.getTime() - 2 * 60 * 60 * 1000),
+    metadata: {
+      contractId,
+      localResolution: 'CHECKOUT_ABANDONED',
+      checkoutExpiresAt: new Date(now.getTime() - 90 * 60 * 1000).toISOString(),
+    },
+  });
+  legacyPayment.contractId = contractId;
+  legacyPayment.employerId = employerId;
+  legacyPayment.escrow = {
+    id: escrowId,
+    currency: 'NGN',
+    freelanceContract: {
+      contract: {
+        id: contractId,
+        employerId,
+        freelanceDetails: { currency: 'NGN' },
+      },
+    },
+  };
+  storedPayment = legacyPayment;
+  mockPrisma.$queryRaw.mockResolvedValueOnce([legacyPayment]);
+  mockPrisma.payment.findUnique.mockImplementation(async () => storedPayment);
+  mockPrisma.payment.update.mockImplementation(async ({ data }) => {
+    storedPayment = { ...storedPayment, ...data };
+    return storedPayment;
+  });
+  mockPrisma.payment.updateMany.mockImplementation(async ({ data }) => {
+    storedPayment = { ...storedPayment, ...data };
+    if (data.metadata) storedPayment.metadata = data.metadata;
+    return { count: 1 };
+  });
+
+  const result = await processPendingContractPaymentReconciliation({ now });
+
+  expect(result).toEqual({ examined: 1, reconciled: 1, pending: 0, failed: 0 });
+  expect(getFlutterwaveTransactionByReference).toHaveBeenCalledWith(providerReference);
+  expect(storedPayment.status).toBe('FAILED');
+  expect(storedPayment.metadata).toMatchObject({
+    localResolution: 'CHECKOUT_ABANDONED',
+    providerLookupResult: 'EMPTY',
+    abandonmentGraceElapsedAt: expect.any(String),
+  });
+});
+
 test('scheduled reconciliation resolves an abandoned checkout when Flutterwave later confirms success', async () => {
   const now = new Date();
   const expiredPayment = payment({

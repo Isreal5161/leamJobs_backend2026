@@ -263,6 +263,7 @@ const handleSeekerSubscriptionWebhook = async ({ payload, providerReference, tra
       transactionId: String(transactionId),
       returnProviderFailure: true,
       recordCancelledPaymentForReview: true,
+      forceReconciliation: true,
     }),
   });
 };

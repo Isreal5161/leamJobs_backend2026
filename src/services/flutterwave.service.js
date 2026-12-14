@@ -171,7 +171,7 @@ export const getFlutterwaveTransactionsByReference = async ({ txRef, from, to, p
   }
   const query = new URLSearchParams({ from, to, tx_ref: txRef, page: String(page) });
   const payload = await requestFlutterwave(`/transactions?${query.toString()}`, { method: 'GET' });
-  if (!Array.isArray(payload?.data)) {
+  if (!payload || payload.status !== 'success' || !Array.isArray(payload.data)) {
     throw new FlutterwaveRequestError('Flutterwave returned an invalid transaction list');
   }
   const totalPages = payload.meta?.page_info?.total_pages;
@@ -193,11 +193,36 @@ export const getFlutterwaveTransactionByReference = async (txRef) => {
   }
   const query = new URLSearchParams({ tx_ref: txRef });
   const payload = await requestFlutterwave(`/transactions/verify_by_reference?${query.toString()}`, { method: 'GET' });
+  if (!payload || typeof payload !== 'object' || payload.status !== 'success') {
+    throw new FlutterwaveRequestError('Flutterwave returned an invalid reference lookup response', { outcomeUnknown: true });
+  }
   const data = payload?.data;
-  if (data === undefined || data === null) return { transactions: [], totalPages: 0 };
-  if (Array.isArray(data)) return { transactions: data, totalPages: data.length ? 1 : 0 };
-  if (typeof data === 'object') return { transactions: [data], totalPages: 1 };
-  throw new FlutterwaveRequestError('Flutterwave returned an invalid reference lookup response');
+  if (Array.isArray(data)) {
+    const totalPages = payload.meta?.page_info?.total_pages;
+    if (totalPages !== undefined && (!Number.isInteger(totalPages) || totalPages < 0)) {
+      throw new FlutterwaveRequestError('Flutterwave returned invalid reference lookup pagination', { outcomeUnknown: true });
+    }
+    if (data.length && totalPages === 0) {
+      throw new FlutterwaveRequestError('Flutterwave returned inconsistent reference lookup pagination', { outcomeUnknown: true });
+    }
+    for (const transaction of data) {
+      const id = String(transaction?.id ?? transaction?.transaction_id ?? '');
+      const reference = String(transaction?.tx_ref ?? transaction?.reference ?? '');
+      if (!/^\d{1,32}$/.test(id) || reference !== txRef) {
+        throw new FlutterwaveRequestError('Flutterwave returned an invalid reference lookup transaction', { outcomeUnknown: true });
+      }
+    }
+    return { transactions: data, totalPages: data.length ? totalPages ?? 1 : totalPages ?? 0 };
+  }
+  if (!data || typeof data !== 'object') {
+    throw new FlutterwaveRequestError('Flutterwave returned an invalid reference lookup response', { outcomeUnknown: true });
+  }
+  const id = String(data.id ?? data.transaction_id ?? '');
+  const reference = String(data.tx_ref ?? data.reference ?? '');
+  if (!/^\d{1,32}$/.test(id) || reference !== txRef) {
+    throw new FlutterwaveRequestError('Flutterwave returned an invalid reference lookup transaction', { outcomeUnknown: true });
+  }
+  return { transactions: [data], totalPages: 1 };
 };
 
 export const getFlutterwaveBanks = async (countryCode = 'NG') => {

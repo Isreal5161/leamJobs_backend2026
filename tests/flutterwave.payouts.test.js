@@ -135,6 +135,47 @@ test('supports exact Flutterwave transaction lookup by reference', async () => {
   expect(parsedUrl.searchParams.get('tx_ref')).toBe('subscription-ref');
 });
 
+test('accepts an explicitly successful empty exact-reference result', async () => {
+  fetchMock.mockResolvedValue(response({ status: 'success', data: [] }));
+
+  await expect(getFlutterwaveTransactionByReference('subscription-ref'))
+    .resolves.toEqual({ transactions: [], totalPages: 0 });
+});
+
+test.each([
+  ['missing status', { data: [] }],
+  ['missing data', { status: 'success' }],
+  ['null data', { status: 'success', data: null }],
+  ['wrong data type', { status: 'success', data: 'no transactions' }],
+  ['empty envelope', {}],
+  ['malformed transaction', { status: 'success', data: {} }],
+  ['unrelated transaction reference', { status: 'success', data: { id: 12345, tx_ref: 'another-ref' } }],
+  ['invalid pagination', { status: 'success', data: [], meta: { page_info: { total_pages: -1 } } }],
+])('rejects exact-reference response with %s instead of treating it as empty', async (_label, payload) => {
+  fetchMock.mockResolvedValue(response(payload));
+
+  await expect(getFlutterwaveTransactionByReference('subscription-ref'))
+    .rejects.toMatchObject({ name: 'FlutterwaveRequestError', outcomeUnknown: true });
+});
+
+test.each([400, 401, 403, 429, 503])('does not treat HTTP %s as an empty exact-reference result', async (httpStatus) => {
+  fetchMock.mockResolvedValue(response({
+    status: 'error',
+    message: 'Provider lookup failed',
+    data: null,
+  }, httpStatus));
+
+  await expect(getFlutterwaveTransactionByReference('subscription-ref'))
+    .rejects.toMatchObject({ name: 'FlutterwaveRequestError', originalHttpStatus: httpStatus });
+});
+
+test('does not treat a network failure as an empty exact-reference result', async () => {
+  fetchMock.mockRejectedValue(new Error('network unavailable'));
+
+  await expect(getFlutterwaveTransactionByReference('subscription-ref'))
+    .rejects.toMatchObject({ name: 'FlutterwaveRequestError', outcomeUnknown: true });
+});
+
 test('preserves bounded provider Retry-After guidance for reconciliation backoff', async () => {
   fetchMock.mockResolvedValue(response({
     status: 'error',

@@ -96,6 +96,7 @@ test('subscription return reconciles as the stored owner even without a transact
     returnFailureState: true,
     recordCancelledPaymentForReview: true,
     forceReferenceLookup: true,
+    forceReconciliation: true,
   });
 });
 

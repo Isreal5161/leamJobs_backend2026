@@ -111,6 +111,7 @@ export const reconcileFlutterwaveReturn = async ({ providerReference, transactio
         returnFailureState: true,
         recordCancelledPaymentForReview: true,
         forceReferenceLookup: !verifiedTransactionId,
+        forceReconciliation: true,
       });
     } else {
       await reconcileFlutterwaveContractReturn({ providerReference, transactionId: verifiedTransactionId });

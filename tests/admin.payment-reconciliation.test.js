@@ -1,11 +1,26 @@
 import { jest } from '@jest/globals';
 
 const mockPaymentFindUnique = jest.fn();
+const mockPaymentUpdateMany = jest.fn();
+const mockQueryRaw = jest.fn();
 const mockReconcileFlutterwaveContractReturn = jest.fn();
 const mockVerifySeekerSubscriptionPayment = jest.fn();
 
 jest.unstable_mockModule('../src/config/database.js', () => ({
-  prisma: { payment: { findUnique: mockPaymentFindUnique } },
+  prisma: {
+    payment: {
+      findUnique: mockPaymentFindUnique,
+      updateMany: mockPaymentUpdateMany,
+    },
+    $queryRaw: mockQueryRaw,
+    $transaction: jest.fn(async (callback) => callback({
+      payment: {
+        findUnique: mockPaymentFindUnique,
+        updateMany: mockPaymentUpdateMany,
+      },
+      $queryRaw: mockQueryRaw,
+    })),
+  },
 }));
 jest.unstable_mockModule('../src/services/contractPayment.service.js', () => ({
   reconcileFlutterwaveContractReturn: mockReconcileFlutterwaveContractReturn,
@@ -29,10 +44,19 @@ const storedPayment = (overrides = {}) => ({
 
 beforeEach(() => {
   jest.clearAllMocks();
+  mockPaymentUpdateMany.mockResolvedValue({ count: 1 });
+  mockQueryRaw.mockResolvedValue([{ id: 'payment-1' }]);
   mockReconcileFlutterwaveContractReturn.mockResolvedValue({ pending: true });
   mockVerifySeekerSubscriptionPayment.mockResolvedValue({ pending: true });
   mockPaymentFindUnique
     .mockResolvedValueOnce(storedPayment())
+    .mockResolvedValueOnce({
+      id: 'payment-1',
+      status: 'PROCESSING',
+      transactionId: null,
+      verifiedAt: null,
+      metadata: { reconciliationAttemptCount: 1 },
+    })
     .mockResolvedValueOnce({
       id: 'payment-1',
       status: 'PROCESSING',
@@ -69,6 +93,13 @@ test('admin reconciliation dispatches subscription payments to authoritative ref
       transactionId: '12345',
       verifiedAt: new Date('2026-12-01T12:00:00.000Z'),
       metadata: { localResolution: 'CHECKOUT_ABANDONED', manualReviewRequired: true },
+    })
+    .mockResolvedValueOnce({
+      id: 'payment-1',
+      status: 'SUCCESSFUL',
+      transactionId: '12345',
+      verifiedAt: new Date('2026-12-01T12:00:00.000Z'),
+      metadata: { localResolution: 'CHECKOUT_ABANDONED', manualReviewRequired: true },
     });
 
   const result = await reconcileAdminFlutterwavePayment({ paymentId: 'payment-1' });
@@ -80,6 +111,7 @@ test('admin reconciliation dispatches subscription payments to authoritative ref
     returnFailureState: true,
     recordCancelledPaymentForReview: true,
     forceReferenceLookup: false,
+    forceReconciliation: true,
   });
   expect(result.localResolution).toBe('CHECKOUT_ABANDONED');
   expect(result.manualReviewRequired).toBe(true);
