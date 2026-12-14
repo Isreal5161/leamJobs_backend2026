@@ -8,6 +8,7 @@ global.fetch = fetchMock;
 const {
   createFlutterwaveTransfer,
   getFlutterwaveBanks,
+  getFlutterwaveTransactionByReference,
   getFlutterwaveTransactionsByReference,
   getFlutterwaveTransferById,
   initializeFlutterwavePayment,
@@ -15,9 +16,10 @@ const {
   resolveFlutterwaveBankAccount,
 } = await import('../src/services/flutterwave.service.js');
 
-const response = (data, status = 200) => ({
+const response = (data, status = 200, headers = {}) => ({
   ok: status >= 200 && status < 300,
   status,
+  headers: { get: (name) => headers[name.toLowerCase()] ?? null },
   json: jest.fn().mockResolvedValue(data),
 });
 
@@ -76,6 +78,79 @@ test('lists Flutterwave transactions by reference with the supplied date range a
   expect(requestUrl.searchParams.get('from')).toBe('2026-10-11');
   expect(requestUrl.searchParams.get('to')).toBe('2026-10-12');
   expect(requestUrl.searchParams.get('page')).toBe('2');
+});
+
+test('accepts empty transaction search results with zero pages or missing page metadata', async () => {
+  fetchMock.mockResolvedValueOnce(response({ status: 'success', data: [], meta: { page_info: { total_pages: 0 } } }));
+  await expect(getFlutterwaveTransactionsByReference({
+    txRef: 'subscription-ref',
+    from: '2026-12-01',
+    to: '2026-12-14',
+  })).resolves.toEqual({ transactions: [], totalPages: 0 });
+
+  fetchMock.mockResolvedValueOnce(response({
+    status: 'success',
+    data: [],
+    meta: { page_info: { total_pages: 1 } },
+  }));
+  await expect(getFlutterwaveTransactionsByReference({
+    txRef: 'subscription-ref',
+    from: '2026-12-01',
+    to: '2026-12-14',
+  })).resolves.toEqual({ transactions: [], totalPages: 1 });
+
+  fetchMock.mockResolvedValueOnce(response({ status: 'success', data: [] }));
+  await expect(getFlutterwaveTransactionsByReference({
+    txRef: 'subscription-ref',
+    from: '2026-12-01',
+    to: '2026-12-14',
+  })).resolves.toEqual({ transactions: [], totalPages: 0 });
+});
+
+test('rejects transaction rows paired with zero pages as inconsistent provider data', async () => {
+  fetchMock.mockResolvedValue(response({
+    status: 'success',
+    data: [{ id: 12345, tx_ref: 'subscription-ref' }],
+    meta: { page_info: { total_pages: 0 } },
+  }));
+  await expect(getFlutterwaveTransactionsByReference({
+    txRef: 'subscription-ref',
+    from: '2026-12-01',
+    to: '2026-12-14',
+  })).rejects.toMatchObject({ name: 'FlutterwaveRequestError' });
+});
+
+test('supports exact Flutterwave transaction lookup by reference', async () => {
+  fetchMock.mockResolvedValue(response({
+    status: 'success',
+    data: { id: 12345, tx_ref: 'subscription-ref' },
+  }));
+  await expect(getFlutterwaveTransactionByReference('subscription-ref')).resolves.toEqual({
+    transactions: [{ id: 12345, tx_ref: 'subscription-ref' }],
+    totalPages: 1,
+  });
+  const [url] = fetchMock.mock.calls[0];
+  const parsedUrl = new URL(url);
+  expect(parsedUrl.pathname).toBe('/v3/transactions/verify_by_reference');
+  expect(parsedUrl.searchParams.get('tx_ref')).toBe('subscription-ref');
+});
+
+test('preserves bounded provider Retry-After guidance for reconciliation backoff', async () => {
+  fetchMock.mockResolvedValue(response({
+    status: 'error',
+    message: 'Rate limited',
+    code: 'RATE_LIMITED',
+  }, 429, { 'retry-after': '120' }));
+  const error = await getFlutterwaveTransactionsByReference({
+    txRef: 'subscription-ref',
+    from: '2026-12-01',
+    to: '2026-12-14',
+  }).catch((caught) => caught);
+  expect(error).toMatchObject({
+    status: 422,
+    originalHttpStatus: 429,
+    retryAfterMs: 120000,
+  });
 });
 
 test('retains expected provider status and symbolic diagnostic code without retaining the payload', async () => {

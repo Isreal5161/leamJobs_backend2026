@@ -20,6 +20,7 @@ export class FlutterwaveRequestError extends Error {
     providerStatus,
     providerCode,
     providerMessage,
+    retryAfterMs,
   } = {}) {
     super(message);
     this.name = 'FlutterwaveRequestError';
@@ -29,6 +30,7 @@ export class FlutterwaveRequestError extends Error {
     if (providerStatus !== undefined) this.providerStatus = providerStatus;
     if (providerCode !== undefined) this.providerCode = providerCode;
     this.providerMessage = sanitizeProviderMessage(providerMessage);
+    if (Number.isSafeInteger(retryAfterMs) && retryAfterMs >= 0) this.retryAfterMs = retryAfterMs;
   }
 }
 
@@ -60,6 +62,15 @@ const safeProviderStatus = (value) => (
 const safeProviderCode = (value) => (
   typeof value === 'string' && /^[A-Z][A-Z_]{0,63}$/.test(value) ? value : undefined
 );
+
+const parseRetryAfter = (value, now = Date.now()) => {
+  if (typeof value !== 'string' || !value.trim()) return undefined;
+  const seconds = Number(value);
+  const delay = Number.isFinite(seconds)
+    ? seconds * 1000
+    : Date.parse(value) - now;
+  return Number.isFinite(delay) ? Math.min(Math.max(Math.ceil(delay), 0), 24 * 60 * 60 * 1000) : undefined;
+};
 
 const requireSecretKey = () => {
   if (!env.FLUTTERWAVE_SECRET_KEY) {
@@ -113,6 +124,7 @@ const requestFlutterwave = async (path, options = {}) => {
       providerStatus: safeProviderStatus(payload?.status),
       providerCode: safeProviderCode(payload?.code),
       providerMessage: payload?.message,
+      retryAfterMs: parseRetryAfter(response.headers?.get?.('retry-after')),
       },
     );
   }
@@ -162,12 +174,30 @@ export const getFlutterwaveTransactionsByReference = async ({ txRef, from, to, p
   if (!Array.isArray(payload?.data)) {
     throw new FlutterwaveRequestError('Flutterwave returned an invalid transaction list');
   }
+  const totalPages = payload.meta?.page_info?.total_pages;
+  if (totalPages !== undefined && (!Number.isInteger(totalPages) || totalPages < 0)) {
+    throw new FlutterwaveRequestError('Flutterwave returned invalid transaction pagination');
+  }
+  if (payload.data.length && totalPages === 0) {
+    throw new FlutterwaveRequestError('Flutterwave returned inconsistent transaction pagination');
+  }
   return {
     transactions: payload.data,
-    totalPages: Number.isInteger(payload.meta?.page_info?.total_pages)
-      ? payload.meta.page_info.total_pages
-      : 1,
+    totalPages: totalPages ?? (payload.data.length ? 1 : 0),
   };
+};
+
+export const getFlutterwaveTransactionByReference = async (txRef) => {
+  if (typeof txRef !== 'string' || !txRef.trim()) {
+    throw new FlutterwaveRequestError('A valid Flutterwave transaction reference is required', { status: 422 });
+  }
+  const query = new URLSearchParams({ tx_ref: txRef });
+  const payload = await requestFlutterwave(`/transactions/verify_by_reference?${query.toString()}`, { method: 'GET' });
+  const data = payload?.data;
+  if (data === undefined || data === null) return { transactions: [], totalPages: 0 };
+  if (Array.isArray(data)) return { transactions: data, totalPages: data.length ? 1 : 0 };
+  if (typeof data === 'object') return { transactions: [data], totalPages: 1 };
+  throw new FlutterwaveRequestError('Flutterwave returned an invalid reference lookup response');
 };
 
 export const getFlutterwaveBanks = async (countryCode = 'NG') => {

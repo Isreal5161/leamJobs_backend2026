@@ -95,7 +95,11 @@ const mockPrisma = {
     update: jest.fn(),
   },
   user: { findUnique: jest.fn() },
-  notification: { create: jest.fn() },
+  notification: {
+    findFirst: jest.fn().mockResolvedValue(null),
+    findUnique: jest.fn(),
+    create: jest.fn(),
+  },
   $transaction: jest.fn(async (callback) => callback(mockPrisma)),
   $queryRaw: jest.fn().mockResolvedValue([]),
 };
@@ -120,6 +124,7 @@ jest.unstable_mockModule('../src/services/contractPayment.service.js', () => ({
 jest.unstable_mockModule('../src/services/flutterwave.service.js', () => ({
   FLUTTERWAVE_CHECKOUT_SESSION_MS: 15 * 60 * 1000,
   FLUTTERWAVE_CHECKOUT_SESSION_MINUTES: 15,
+  getFlutterwaveTransactionByReference: jest.fn().mockResolvedValue({ transactions: [], totalPages: 0 }),
   getFlutterwaveTransactionsByReference: jest.fn().mockResolvedValue({ transactions: [], totalPages: 1 }),
   initializeFlutterwavePayment: mockInitializeFlutterwavePayment,
   verifyFlutterwaveTransaction: mockVerifyFlutterwaveTransaction,
@@ -475,6 +480,11 @@ test('late successful Flutterwave webhook after a failed payment is recorded for
     manualReviewReason: 'PAYMENT_CONFIRMED_AFTER_SUBSCRIPTION_FAILURE',
   });
   expect(mockPrisma.subscription.updateMany).not.toHaveBeenCalled();
+  expect(mockPrisma.notification.create).toHaveBeenCalledWith(expect.objectContaining({
+    data: expect.objectContaining({
+      eventKey: 'subscription:payment-late-success-review:payment-1',
+    }),
+  }));
 });
 
 test('late successful Flutterwave webhook after local checkout abandonment is recorded for review', async () => {

@@ -88,14 +88,38 @@ const mapPayment = (payment, webhookHistory = []) => {
       && Number.isFinite(Date.parse(payment.metadata.reconciliationLastCheckedAt))
       ? payment.metadata.reconciliationLastCheckedAt
       : null,
+    lastReconciliationAttemptAt: typeof payment.metadata?.reconciliationLastAttemptAt === 'string'
+      && Number.isFinite(Date.parse(payment.metadata.reconciliationLastAttemptAt))
+      ? payment.metadata.reconciliationLastAttemptAt
+      : null,
+    lastSuccessfulProviderLookupAt: typeof payment.metadata?.reconciliationLastSuccessfulLookupAt === 'string'
+      && Number.isFinite(Date.parse(payment.metadata.reconciliationLastSuccessfulLookupAt))
+      ? payment.metadata.reconciliationLastSuccessfulLookupAt
+      : null,
+    reconciliationNextRetryAt: typeof payment.metadata?.reconciliationNextRetryAt === 'string'
+      && Number.isFinite(Date.parse(payment.metadata.reconciliationNextRetryAt))
+      ? payment.metadata.reconciliationNextRetryAt
+      : null,
+    reconciliationSearchComplete: typeof payment.metadata?.reconciliationSearchCompleteAt === 'string'
+      && Number.isFinite(Date.parse(payment.metadata.reconciliationSearchCompleteAt)),
     reconciliationAttemptCount: Number.isSafeInteger(payment.metadata?.reconciliationAttemptCount)
       && payment.metadata.reconciliationAttemptCount >= 0
       ? payment.metadata.reconciliationAttemptCount
       : 0,
+    reconciliationEscalated: typeof payment.metadata?.reconciliationEscalatedAt === 'string'
+      && Number.isFinite(Date.parse(payment.metadata.reconciliationEscalatedAt)),
     failureReason: typeof failureReason === 'string' && /^[a-z0-9_.-]{1,100}$/i.test(failureReason)
       ? failureReason
       : null,
     locallyAbandoned: payment.metadata?.localResolution === 'CHECKOUT_ABANDONED',
+    checkoutExpiresAt: typeof payment.metadata?.checkoutExpiresAt === 'string'
+      && Number.isFinite(Date.parse(payment.metadata.checkoutExpiresAt))
+      ? payment.metadata.checkoutExpiresAt
+      : null,
+    checkoutSessionExpiredAt: typeof payment.metadata?.checkoutSessionExpiredAt === 'string'
+      && Number.isFinite(Date.parse(payment.metadata.checkoutSessionExpiredAt))
+      ? payment.metadata.checkoutSessionExpiredAt
+      : null,
     webhookHistory,
     verifiedAt: payment.verifiedAt,
     createdAt: payment.createdAt,

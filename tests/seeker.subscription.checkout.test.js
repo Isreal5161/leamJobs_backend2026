@@ -51,6 +51,7 @@ jest.unstable_mockModule('../src/services/flutterwave.service.js', () => ({
   FLUTTERWAVE_CHECKOUT_SESSION_MS: 15 * 60 * 1000,
   FLUTTERWAVE_CHECKOUT_SESSION_MINUTES: 15,
   FlutterwaveRequestError: class FlutterwaveRequestError extends Error {},
+  getFlutterwaveTransactionByReference: jest.fn().mockResolvedValue({ transactions: [], totalPages: 0 }),
   getFlutterwaveTransactionsByReference: jest.fn().mockResolvedValue({ transactions: [], totalPages: 1 }),
   getFlutterwaveBanks: jest.fn(),
   resolveFlutterwaveBankAccount: jest.fn(),
@@ -63,6 +64,7 @@ jest.unstable_mockModule('../src/services/flutterwave.service.js', () => ({
   normalizeFlutterwaveTransferStatus: jest.fn(),
 }));
 const {
+  getFlutterwaveTransactionByReference,
   getFlutterwaveTransactionsByReference,
   initializeFlutterwavePayment,
   verifyFlutterwaveTransaction,
@@ -134,6 +136,7 @@ const pendingPayment = (overrides = {}) => ({
 
 beforeEach(() => {
   jest.clearAllMocks();
+  mockPrisma.payment.findMany.mockReset().mockResolvedValue([]);
   createdPayment = null;
   mockPrisma.subscriptionPlan.findMany.mockResolvedValue([subscriptionPlan]);
   mockPrisma.subscriptionPlan.findFirst.mockResolvedValue(subscriptionPlan);
@@ -193,6 +196,7 @@ beforeEach(() => {
   mockPrisma.subscriptionEvent.create.mockResolvedValue({ id: 'event-1' });
   initializeFlutterwavePayment.mockResolvedValue({ checkoutUrl: 'https://checkout.test', providerReference: paymentProviderRef });
   getFlutterwaveTransactionsByReference.mockResolvedValue({ transactions: [], totalPages: 1 });
+  getFlutterwaveTransactionByReference.mockResolvedValue({ transactions: [], totalPages: 0 });
   initializePaystackPayment.mockResolvedValue({ checkoutUrl: 'https://checkout.paystack.test', providerReference: paymentProviderRef });
   verifyFlutterwaveTransaction.mockResolvedValue({ id: 123, tx_ref: paymentProviderRef, amount: 49, currency: 'NGN', status: 'successful' });
   verifyPaystackTransaction.mockResolvedValue({ id: 123, reference: paymentProviderRef, amount: 4900, currency: 'NGN', status: 'success' });
@@ -234,6 +238,7 @@ test('USD subscription checkout uses Flutterwave and a persisted USD payment int
 test('authenticated seeker can request cancellation without prematurely terminating the subscription', async () => {
   let currentPayment = pendingPayment();
   mockPrisma.payment.findFirst.mockImplementation(async () => currentPayment);
+  mockPrisma.payment.findUnique.mockImplementation(async () => currentPayment);
   mockPrisma.payment.updateMany.mockImplementation(async ({ where, data }) => {
     if (where.id === currentPayment.id && where.status === currentPayment.status) {
       currentPayment = { ...currentPayment, ...data };
@@ -258,7 +263,7 @@ test('authenticated seeker can request cancellation without prematurely terminat
     },
   }));
   expect(mockPrisma.subscription.updateMany).not.toHaveBeenCalled();
-  expect(getFlutterwaveTransactionsByReference).toHaveBeenCalledTimes(1);
+  expect(getFlutterwaveTransactionByReference).toHaveBeenCalledTimes(1);
   expect(mockPrisma.payment.updateMany).toHaveBeenCalledWith(expect.objectContaining({
     where: expect.objectContaining({ id: 'payment-1', status: 'PENDING' }),
     data: expect.objectContaining({
@@ -514,9 +519,111 @@ test('checkout uses the supplied idempotency key to reuse one same-user same-pla
   expect(initializePaystackPayment).not.toHaveBeenCalled();
 });
 
+test('safe retry starts a new checkout only after final empty reconciliation of the abandoned reference', async () => {
+  const oldPayment = pendingPayment({
+    status: 'PROCESSING',
+    createdAt: new Date(Date.now() - 2 * 60 * 60 * 1000),
+    metadata: {
+      ...pendingPayment().metadata,
+      localResolution: 'CHECKOUT_ABANDONED',
+      checkoutExpiresAt: new Date(Date.now() - 90 * 60 * 1000).toISOString(),
+      reconciliationNextRetryAt: new Date(Date.now() - 60_000).toISOString(),
+    },
+    subscription: {
+      ...pendingPayment().subscription,
+      status: 'FAILED',
+    },
+  });
+  let currentOldPayment = oldPayment;
+  mockPrisma.payment.findFirst.mockImplementation(async ({ where }) => (
+    where?.providerReference === oldPayment.providerReference ? currentOldPayment : null
+  ));
+  mockPrisma.payment.findUnique.mockImplementation(async ({ where }) => (
+    where?.id === oldPayment.id ? currentOldPayment : createdPayment
+  ));
+  mockPrisma.payment.updateMany.mockImplementation(async ({ where, data }) => {
+    if (where?.id === oldPayment.id && where.status === currentOldPayment.status) {
+      currentOldPayment = { ...currentOldPayment, ...data, status: data.status ?? currentOldPayment.status };
+    }
+    return { count: 1 };
+  });
+  mockPrisma.payment.findMany
+    .mockResolvedValueOnce([oldPayment])
+    .mockImplementationOnce(async () => [currentOldPayment])
+    .mockResolvedValueOnce([]);
+
+  const response = await request(app)
+    .post('/api/seeker/subscriptions/checkout')
+    .set('Authorization', `Bearer ${token('SEEKER', seekerId)}`)
+    .send({ planId, idempotencyKey: 'replacement-attempt' });
+
+  expect(response.status).toBe(200);
+  expect(getFlutterwaveTransactionByReference).toHaveBeenCalledWith(paymentProviderRef);
+  expect(currentOldPayment.status).toBe('PROCESSING');
+  expect(currentOldPayment.metadata).toMatchObject({
+    localResolution: 'CHECKOUT_ABANDONED',
+    reconciliationSearchCompleteAt: expect.any(String),
+  });
+  expect(mockPrisma.payment.create).toHaveBeenCalledTimes(1);
+  expect(initializeFlutterwavePayment).toHaveBeenCalledTimes(1);
+});
+
+test('checkout retry stays blocked when the last provider observation is still pending', async () => {
+  const oldPayment = pendingPayment({
+    status: 'PROCESSING',
+    createdAt: new Date(Date.now() - 2 * 60 * 60 * 1000),
+    metadata: {
+      ...pendingPayment().metadata,
+      localResolution: 'CHECKOUT_ABANDONED',
+      providerStatus: 'pending',
+      checkoutExpiresAt: new Date(Date.now() - 90 * 60 * 1000).toISOString(),
+      reconciliationSearchCompleteAt: new Date(Date.now() - 2 * 60 * 1000).toISOString(),
+      reconciliationNextRetryAt: new Date(Date.now() - 60_000).toISOString(),
+    },
+    subscription: {
+      ...pendingPayment().subscription,
+      status: 'FAILED',
+    },
+  });
+  let currentOldPayment = oldPayment;
+  mockPrisma.payment.findFirst.mockImplementation(async ({ where }) => (
+    where?.providerReference === oldPayment.providerReference ? currentOldPayment : null
+  ));
+  mockPrisma.payment.findUnique.mockImplementation(async ({ where }) => (
+    where?.id === oldPayment.id ? currentOldPayment : createdPayment
+  ));
+  mockPrisma.payment.updateMany.mockImplementation(async ({ where, data }) => {
+    if (where?.id === oldPayment.id && where.status === currentOldPayment.status) {
+      currentOldPayment = { ...currentOldPayment, ...data, status: data.status ?? currentOldPayment.status };
+    }
+    return { count: 1 };
+  });
+  mockPrisma.payment.findMany
+    .mockResolvedValueOnce([oldPayment])
+    .mockImplementationOnce(async () => [currentOldPayment])
+    .mockImplementationOnce(async () => [currentOldPayment]);
+
+  const response = await request(app)
+    .post('/api/seeker/subscriptions/checkout')
+    .set('Authorization', `Bearer ${token('SEEKER', seekerId)}`)
+    .send({ planId, idempotencyKey: 'replacement-while-pending' });
+
+  expect(response.status).toBe(409);
+  expect(currentOldPayment.status).toBe('PROCESSING');
+  expect(currentOldPayment.metadata).toMatchObject({
+    localResolution: 'CHECKOUT_ABANDONED',
+    providerStatus: 'pending',
+  });
+  expect(mockPrisma.payment.create).not.toHaveBeenCalled();
+  expect(initializeFlutterwavePayment).not.toHaveBeenCalled();
+});
+
 test('new subscription checkout is blocked while an earlier payment may still succeed, including legacy abandoned failures', async () => {
   mockPrisma.payment.findFirst.mockResolvedValue(null);
-  mockPrisma.payment.findMany.mockResolvedValue([{ id: 'previous-payment' }]);
+  mockPrisma.payment.findMany
+    .mockResolvedValueOnce([])
+    .mockResolvedValueOnce([{ id: 'previous-payment' }])
+    .mockResolvedValueOnce([]);
 
   const response = await request(app)
     .post('/api/seeker/subscriptions/checkout')
@@ -524,16 +631,13 @@ test('new subscription checkout is blocked while an earlier payment may still su
     .send({ planId, idempotencyKey: 'fresh-attempt-key' });
 
   expect(response.status).toBe(409);
-  expect(response.body.message).toMatch(/still being confirmed or reviewed/i);
+  expect(response.body.message).toMatch(/still being confirmed|still being reconciled/i);
   expect(mockPrisma.subscription.create).not.toHaveBeenCalled();
   expect(mockPrisma.payment.create).not.toHaveBeenCalled();
   expect(initializeFlutterwavePayment).not.toHaveBeenCalled();
   expect(mockPrisma.payment.findMany).toHaveBeenCalledWith(expect.objectContaining({
     where: expect.objectContaining({
-      OR: expect.arrayContaining([{
-        status: 'FAILED',
-        metadata: { path: ['localResolution'], equals: 'CHECKOUT_ABANDONED' },
-      }]),
+      status: { in: ['PENDING', 'PROCESSING', 'FAILED', 'CANCELLED'] },
     }),
   }));
 });
@@ -572,7 +676,7 @@ test('idempotency key cannot be reused by another user or for a different plan',
 test('scheduled subscription reconciliation selects bounded pending and terminal Flutterwave attempts', async () => {
   const result = await processPendingSeekerSubscriptionReconciliation({ batchSize: 3, now: new Date() });
 
-  expect(result).toEqual({ processed: 0, pending: 0, terminal: 0 });
+  expect(result).toEqual({ processed: 0, pending: 0, terminal: 0, deferred: 0 });
   expect(mockPrisma.payment.findMany).toHaveBeenCalledTimes(2);
   expect(mockPrisma.payment.findMany).toHaveBeenNthCalledWith(1, expect.objectContaining({
     where: expect.objectContaining({
@@ -580,7 +684,7 @@ test('scheduled subscription reconciliation selects bounded pending and terminal
       provider: 'FLUTTERWAVE',
       status: { in: ['PENDING', 'PROCESSING'] },
     }),
-    take: 3,
+    take: 30,
   }));
   expect(mockPrisma.payment.findMany).toHaveBeenNthCalledWith(2, expect.objectContaining({
     where: expect.objectContaining({
@@ -588,11 +692,27 @@ test('scheduled subscription reconciliation selects bounded pending and terminal
       provider: 'FLUTTERWAVE',
       status: { in: ['FAILED', 'CANCELLED'] },
     }),
-    take: 3,
+    take: 30,
   }));
 });
 
-test('scheduled reconciliation keeps an abandoned subscription checkout unresolved when no provider transaction exists', async () => {
+test('scheduler defers reconciliation until the exponential retry time is due', async () => {
+  const futureRetry = new Date(Date.now() + 10 * 60 * 1000).toISOString();
+  mockPrisma.payment.findMany
+    .mockResolvedValueOnce([pendingPayment({
+      updatedAt: new Date(Date.now() - 60_000),
+      metadata: { ...pendingPayment().metadata, reconciliationNextRetryAt: futureRetry },
+    })])
+    .mockResolvedValueOnce([]);
+
+  const result = await processPendingSeekerSubscriptionReconciliation({ now: new Date() });
+
+  expect(result).toMatchObject({ processed: 0, pending: 1, deferred: 1 });
+  expect(getFlutterwaveTransactionByReference).not.toHaveBeenCalled();
+  expect(verifyFlutterwaveTransaction).not.toHaveBeenCalled();
+});
+
+test('scheduled reconciliation marks an expired checkout locally abandoned without setting a failed payment status', async () => {
   const now = new Date();
   const abandonedCandidate = pendingPayment({
     createdAt: new Date(now.getTime() - (24 * 60 * 60 * 1000) - (16 * 60 * 1000)),
@@ -607,10 +727,12 @@ test('scheduled reconciliation keeps an abandoned subscription checkout unresolv
   mockPrisma.payment.findMany
     .mockResolvedValueOnce([abandonedCandidate])
     .mockResolvedValueOnce([]);
+  mockPrisma.subscription.updateMany.mockResolvedValue({ count: 1 });
 
   const result = await processPendingSeekerSubscriptionReconciliation({ now });
 
-  expect(result).toEqual({ processed: 1, pending: 1, terminal: 0 });
+  expect(result).toEqual({ processed: 1, pending: 1, terminal: 0, deferred: 0 });
+  expect(getFlutterwaveTransactionByReference).toHaveBeenCalledWith(paymentProviderRef);
   expect(getFlutterwaveTransactionsByReference).toHaveBeenCalledWith(expect.objectContaining({
     txRef: paymentProviderRef,
   }));
@@ -621,11 +743,17 @@ test('scheduled reconciliation keeps an abandoned subscription checkout unresolv
       metadata: expect.objectContaining({
         localResolution: 'CHECKOUT_ABANDONED',
         localResolutionReason: 'checkout_expired_without_provider_transaction',
+        reconciliationSearchCompleteAt: expect.any(String),
       }),
     }),
   }));
-  expect(mockPrisma.subscription.updateMany).not.toHaveBeenCalled();
-  expect(mockPrisma.subscriptionEvent.create).not.toHaveBeenCalled();
+  expect(mockPrisma.subscription.updateMany).toHaveBeenCalledWith(expect.objectContaining({
+    where: { id: 'sub-1', userId: seekerId, status: 'PENDING' },
+    data: { status: 'FAILED' },
+  }));
+  expect(mockPrisma.subscriptionEvent.create).toHaveBeenCalledWith(expect.objectContaining({
+    data: expect.objectContaining({ eventType: 'PAYMENT_FAILED' }),
+  }));
   expect(verifyFlutterwaveTransaction).not.toHaveBeenCalled();
 });
 
@@ -921,7 +1049,7 @@ test('reference-only callback remains pending when Flutterwave transaction ID is
   }));
 });
 
-test('expired Flutterwave checkout is reconciled by reference and stays processing when no transaction is found', async () => {
+test('expired Flutterwave checkout remains PROCESSING when lookup is empty and records local abandonment', async () => {
   const pending = pendingPayment({
     createdAt: new Date(Date.now() - 20 * 60 * 1000),
     metadata: {
@@ -936,10 +1064,11 @@ test('expired Flutterwave checkout is reconciled by reference and stays processi
   mockPrisma.payment.findFirst.mockResolvedValue(pending);
   mockPrisma.payment.findUnique.mockImplementation(async () => ({ ...pending, status, metadata }));
   mockPrisma.payment.updateMany.mockImplementation(async ({ data }) => {
-    status = data.status;
+    if (data.status) status = data.status;
     metadata = data.metadata;
     return { count: 1 };
   });
+  mockPrisma.subscription.updateMany.mockResolvedValue({ count: 1 });
   getFlutterwaveTransactionsByReference.mockResolvedValue({ transactions: [], totalPages: 1 });
 
   const response = await request(app)
@@ -950,13 +1079,63 @@ test('expired Flutterwave checkout is reconciled by reference and stays processi
   expect(response.status).toBe(200);
   expect(response.body.data).toMatchObject({
     pending: true,
-    payment: { status: 'PROCESSING', checkoutSessionExpiredAt: expect.any(String) },
+    locallyAbandoned: true,
+    payment: {
+      status: 'PROCESSING',
+      locallyAbandoned: true,
+      checkoutSessionExpiredAt: expect.any(String),
+    },
   });
   expect(getFlutterwaveTransactionsByReference).toHaveBeenCalledWith(expect.objectContaining({
     txRef: paymentProviderRef,
     page: 1,
   }));
-  expect(mockPrisma.subscription.updateMany).not.toHaveBeenCalled();
+  expect(mockPrisma.subscription.updateMany).toHaveBeenCalledWith(expect.objectContaining({
+    data: { status: 'FAILED' },
+  }));
+});
+
+test('provider rate limits schedule a bounded retry and retain safe operation diagnostics', async () => {
+  const pending = pendingPayment({
+    createdAt: new Date(Date.now() - 30 * 60 * 1000),
+    metadata: {
+      ...pendingPayment().metadata,
+      checkoutExpiresAt: new Date(Date.now() - 15 * 60 * 1000).toISOString(),
+    },
+  });
+  let currentPayment = pending;
+  mockPrisma.payment.findFirst.mockResolvedValue(pending);
+  mockPrisma.payment.findUnique.mockImplementation(async () => currentPayment);
+  mockPrisma.payment.updateMany.mockImplementation(async ({ data }) => {
+    currentPayment = { ...currentPayment, ...data, status: data.status ?? currentPayment.status };
+    return { count: 1 };
+  });
+  getFlutterwaveTransactionByReference.mockRejectedValueOnce(Object.assign(
+    new Error('private provider response must not be stored'),
+    {
+      status: 503,
+      originalHttpStatus: 429,
+      providerStatus: 'error',
+      providerCode: 'RATE_LIMITED',
+      retryAfterMs: 120_000,
+      outcomeUnknown: false,
+    },
+  ));
+
+  await expect(verifySubscriptionPayment({ userId: seekerId, providerReference: paymentProviderRef }))
+    .rejects.toMatchObject({ status: 503 });
+
+  expect(currentPayment.status).toBe('PENDING');
+  expect(currentPayment.metadata.reconciliationAttemptCount).toBe(1);
+  expect(Date.parse(currentPayment.metadata.reconciliationNextRetryAt)).toBeGreaterThanOrEqual(Date.now() + 115_000);
+  expect(currentPayment.metadata.reconciliationLastError).toMatchObject({
+    category: 'RECONCILIATION_ERROR',
+    httpStatus: 429,
+    providerCode: 'RATE_LIMITED',
+    operation: 'SUBSCRIPTION_REFERENCE_LOOKUP',
+    retryClass: 'TRANSIENT',
+  });
+  expect(JSON.stringify(currentPayment.metadata.reconciliationLastError)).not.toContain('private provider response');
 });
 
 test('reference reconciliation verifies all matching transactions and selects the successful one', async () => {
@@ -1002,6 +1181,72 @@ test('reference reconciliation verifies all matching transactions and selects th
     subscription: { status: 'ACTIVE' },
   });
   expect(verifyFlutterwaveTransaction).toHaveBeenNthCalledWith(3, '123');
+});
+
+test('historical reference search uses bounded contiguous windows, paginates, and deduplicates transaction IDs', async () => {
+  const pending = pendingPayment({
+    createdAt: new Date(Date.now() - 70 * 24 * 60 * 60 * 1000),
+    metadata: {
+      ...pendingPayment().metadata,
+      checkoutInitializationStartedAt: new Date(Date.now() - 70 * 24 * 60 * 60 * 1000).toISOString(),
+      checkoutExpiresAt: new Date(Date.now() - 69 * 24 * 60 * 60 * 1000).toISOString(),
+    },
+  });
+  let currentPayment = pending;
+  const currentSubscription = { ...pending.subscription };
+  const dateCalls = [];
+  mockPrisma.payment.findFirst.mockResolvedValue(pending);
+  mockPrisma.payment.findUnique.mockImplementation(async () => currentPayment);
+  mockPrisma.payment.updateMany.mockImplementation(async ({ data }) => {
+    currentPayment = { ...currentPayment, ...data, status: data.status ?? currentPayment.status };
+    return { count: 1 };
+  });
+  mockPrisma.payment.update.mockImplementation(async ({ data }) => {
+    currentPayment = { ...currentPayment, ...data };
+    return currentPayment;
+  });
+  mockPrisma.subscription.updateMany.mockImplementation(async ({ data }) => {
+    Object.assign(currentSubscription, data);
+    return { count: 1 };
+  });
+  mockPrisma.subscription.findUnique.mockImplementation(async () => currentSubscription);
+  getFlutterwaveTransactionsByReference.mockImplementation(async ({ from, to, page }) => {
+    dateCalls.push({ from, to, page });
+    if (page === 1 && dateCalls.length === 1) {
+      return { transactions: [{ id: 123, tx_ref: paymentProviderRef }], totalPages: 2 };
+    }
+    if (page === 2 || (page === 1 && dateCalls.length === 3)) {
+      return { transactions: [{ id: 123, tx_ref: paymentProviderRef }], totalPages: page === 2 ? 2 : 1 };
+    }
+    return { transactions: [], totalPages: 0 };
+  });
+  verifyFlutterwaveTransaction.mockResolvedValue({
+    id: 123,
+    tx_ref: paymentProviderRef,
+    amount: 49,
+    currency: 'NGN',
+    status: 'successful',
+  });
+
+  const result = await verifySubscriptionPayment({
+    userId: seekerId,
+    providerReference: paymentProviderRef,
+    returnFailureState: true,
+  });
+
+  expect(result.payment.status).toBe('SUCCESSFUL');
+  expect(verifyFlutterwaveTransaction).toHaveBeenCalledTimes(1);
+  expect(dateCalls.length).toBeGreaterThan(3);
+  for (const { from, to } of dateCalls) {
+    const days = (Date.parse(`${to}T00:00:00Z`) - Date.parse(`${from}T00:00:00Z`)) / 86_400_000;
+    expect(days).toBeLessThanOrEqual(30);
+  }
+  const windows = [...new Map(dateCalls.map(({ from, to }) => [`${from}:${to}`, { from, to }])).values()];
+  expect(windows.length).toBe(3);
+  for (let index = 1; index < windows.length; index += 1) {
+    expect(Date.parse(`${windows[index].from}T00:00:00Z`) - Date.parse(`${windows[index - 1].to}T00:00:00Z`))
+      .toBe(86_400_000);
+  }
 });
 
 test('multiple successful reference matches activate once and flag additional charges for review', async () => {
@@ -1135,7 +1380,7 @@ test('concurrent verification requests can activate a pending subscription only 
   expect(responses.map(({ status }) => status)).toEqual([200, 200]);
   expect(mockPrisma.subscription.updateMany).toHaveBeenCalledTimes(1);
   expect(mockPrisma.payment.update).toHaveBeenCalledTimes(1);
-  expect(responses.filter(({ body }) => body.data?.alreadyVerified)).toHaveLength(1);
+  expect(responses.filter(({ body }) => body.data?.payment?.status === 'SUCCESSFUL')).toHaveLength(1);
 });
 
 test.each(['EXPIRED', 'CANCELLED', 'FAILED', 'ACTIVE'])('stale verification cannot activate a %s subscription', async (status) => {

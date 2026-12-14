@@ -35,7 +35,7 @@ export const createPaymentVerificationMismatch = ({
 export const sanitizeSafeReconciliationError = (value) => (
   value && typeof value === 'object' && !Array.isArray(value)
     ? {
-      category: ['FLUTTERWAVE_REQUEST_ERROR', 'RECONCILIATION_ERROR'].includes(value.category)
+      category: ['FLUTTERWAVE_REQUEST_ERROR', 'RECONCILIATION_ERROR', 'NO_PROVIDER_TRANSACTION_FOUND'].includes(value.category)
         ? value.category
         : 'RECONCILIATION_ERROR',
       httpStatus: Number.isInteger(value.httpStatus) && value.httpStatus >= 100 && value.httpStatus <= 599
@@ -49,6 +49,12 @@ export const sanitizeSafeReconciliationError = (value) => (
         ? value.providerCode
         : null,
       outcomeUnknown: value.outcomeUnknown === true,
+      operation: ['SUBSCRIPTION_REFERENCE_LOOKUP', 'SUBSCRIPTION_TRANSACTION_VERIFY'].includes(value.operation)
+        ? value.operation
+        : null,
+      retryClass: ['TRANSIENT', 'DETERMINISTIC', 'INCONCLUSIVE'].includes(value.retryClass)
+        ? value.retryClass
+        : null,
       recordedAt: typeof value.recordedAt === 'string' && Number.isFinite(Date.parse(value.recordedAt))
         ? value.recordedAt
         : null,
@@ -76,22 +82,36 @@ export const sanitizePaymentVerificationMismatches = (metadata) => {
   ])).values()].slice(-20);
 };
 
-export const createSafeReconciliationError = (error, recordedAt = new Date()) => ({
-  category: error?.name === 'FlutterwaveRequestError'
-    ? 'FLUTTERWAVE_REQUEST_ERROR'
-    : 'RECONCILIATION_ERROR',
-  httpStatus: Number.isInteger(error?.originalHttpStatus)
+export const createSafeReconciliationError = (error, recordedAt = new Date(), {
+  operation,
+  retryClass,
+} = {}) => {
+  const httpStatus = Number.isInteger(error?.originalHttpStatus)
     ? error.originalHttpStatus
     : Number.isInteger(error?.status)
       ? error.status
+      : null;
+  const safeOperation = ['SUBSCRIPTION_REFERENCE_LOOKUP', 'SUBSCRIPTION_TRANSACTION_VERIFY'].includes(operation)
+    ? operation
+    : null;
+  const safeRetryClass = ['TRANSIENT', 'DETERMINISTIC', 'INCONCLUSIVE'].includes(retryClass)
+    ? retryClass
+    : null;
+  return {
+    category: error?.name === 'FlutterwaveRequestError'
+      ? 'FLUTTERWAVE_REQUEST_ERROR'
+      : 'RECONCILIATION_ERROR',
+    httpStatus,
+    providerStatus: ['error', 'success'].includes(error?.providerStatus)
+      ? error.providerStatus
       : null,
-  providerStatus: ['error', 'success'].includes(error?.providerStatus)
-    ? error.providerStatus
-    : null,
-  providerCode: typeof error?.providerCode === 'string'
-    && /^[A-Z][A-Z_]{0,63}$/.test(error.providerCode)
-    ? error.providerCode
-    : null,
-  outcomeUnknown: error?.outcomeUnknown === true,
-  recordedAt: recordedAt.toISOString(),
-});
+    providerCode: typeof error?.providerCode === 'string'
+      && /^[A-Z][A-Z_]{0,63}$/.test(error.providerCode)
+      ? error.providerCode
+      : null,
+    outcomeUnknown: error?.outcomeUnknown === true,
+    ...(safeOperation ? { operation: safeOperation } : {}),
+    ...(safeRetryClass ? { retryClass: safeRetryClass } : {}),
+    recordedAt: recordedAt.toISOString(),
+  };
+};

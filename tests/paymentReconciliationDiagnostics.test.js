@@ -61,6 +61,14 @@ test('provider reconciliation diagnostics retain safe error metadata without raw
   });
   expect(JSON.stringify(details)).not.toContain('secret');
   expect(JSON.stringify(details)).not.toContain('123456789');
+
+  expect(createSafeReconciliationError(rawError, new Date('2026-12-13T00:00:00.000Z'), {
+    operation: 'SUBSCRIPTION_REFERENCE_LOOKUP',
+    retryClass: 'TRANSIENT',
+  })).toMatchObject({
+    operation: 'SUBSCRIPTION_REFERENCE_LOOKUP',
+    retryClass: 'TRANSIENT',
+  });
 });
 
 test('verification mismatch history is sanitized, deduplicated and bounded', () => {
@@ -106,6 +114,8 @@ test('admin reconciliation error projection rejects unrecognized or sensitive me
     providerStatus: null,
     providerCode: null,
     outcomeUnknown: false,
+    operation: null,
+    retryClass: null,
     recordedAt: null,
   });
 

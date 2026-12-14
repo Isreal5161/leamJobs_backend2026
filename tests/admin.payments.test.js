@@ -167,6 +167,8 @@ test('exposes safe reconciliation and webhook diagnostics to payment administrat
     status: 'FAILED',
     metadata: {
       localResolution: 'CHECKOUT_ABANDONED',
+      checkoutExpiresAt: '2026-09-10T12:00:00.000Z',
+      checkoutSessionExpiredAt: '2026-09-10T12:02:00.000Z',
       providerStatus: 'pending',
       reconciliationLastCheckedAt: '2026-09-10T12:05:00.000Z',
       reconciliationAttemptCount: 3,
@@ -215,6 +217,8 @@ test('exposes safe reconciliation and webhook diagnostics to payment administrat
     reconciliationAttemptCount: 3,
     failureReason: 'provider_timeout',
     locallyAbandoned: true,
+    checkoutExpiresAt: '2026-09-10T12:00:00.000Z',
+    checkoutSessionExpiredAt: '2026-09-10T12:02:00.000Z',
     verificationMismatches: [{
       reason: 'AMOUNT_MISMATCH',
       providerReference: 'leamjobs_payment_1',
