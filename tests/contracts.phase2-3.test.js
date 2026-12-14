@@ -95,6 +95,8 @@ jest.unstable_mockModule('../src/config/database.js', () => ({ prisma: mockPrism
 jest.unstable_mockModule('../src/services/flutterwave.service.js', () => ({
   FLUTTERWAVE_CHECKOUT_SESSION_MS: 15 * 60 * 1000,
   FLUTTERWAVE_CHECKOUT_SESSION_MINUTES: 15,
+  sanitizeFlutterwaveProviderMessage: (value) => typeof value === 'string' ? value : null,
+  getFlutterwaveTransactionByReference: jest.fn().mockResolvedValue({ transactions: [], totalPages: 0 }),
   getFlutterwaveTransactionsByReference: jest.fn(),
   initializeFlutterwavePayment: jest.fn(),
   verifyFlutterwaveTransaction: jest.fn(),
@@ -150,8 +152,9 @@ beforeEach(() => {
     return storedPayment;
   });
   mockPrisma.payment.updateMany.mockImplementation(async ({ where, data }) => {
-    if (storedPayment?.status !== where.status) return { count: 0 };
-    storedPayment = { ...storedPayment, ...data };
+    const currentPayment = storedPayment ?? payment();
+    if (currentPayment.status !== where.status) return { count: 0 };
+    storedPayment = { ...currentPayment, ...data, status: data.status ?? currentPayment.status };
     return { count: 1 };
   });
   mockPrisma.payment.findUnique.mockImplementation(async () => storedPayment ?? payment());

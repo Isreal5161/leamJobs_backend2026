@@ -124,6 +124,8 @@ jest.unstable_mockModule('../src/services/contractPayment.service.js', () => ({
 jest.unstable_mockModule('../src/services/flutterwave.service.js', () => ({
   FLUTTERWAVE_CHECKOUT_SESSION_MS: 15 * 60 * 1000,
   FLUTTERWAVE_CHECKOUT_SESSION_MINUTES: 15,
+  sanitizeFlutterwaveProviderMessage: (value) => typeof value === 'string' ? value : null,
+  getFlutterwaveTransactionByReference: jest.fn().mockResolvedValue({ transactions: [], totalPages: 0 }),
   getFlutterwaveTransactionByReference: jest.fn().mockResolvedValue({ transactions: [], totalPages: 0 }),
   getFlutterwaveTransactionsByReference: jest.fn().mockResolvedValue({ transactions: [], totalPages: 1 }),
   initializeFlutterwavePayment: mockInitializeFlutterwavePayment,

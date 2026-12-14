@@ -29,12 +29,12 @@ export class FlutterwaveRequestError extends Error {
     if (originalHttpStatus !== undefined) this.originalHttpStatus = originalHttpStatus;
     if (providerStatus !== undefined) this.providerStatus = providerStatus;
     if (providerCode !== undefined) this.providerCode = providerCode;
-    this.providerMessage = sanitizeProviderMessage(providerMessage);
+    this.providerMessage = sanitizeFlutterwaveProviderMessage(providerMessage);
     if (Number.isSafeInteger(retryAfterMs) && retryAfterMs >= 0) this.retryAfterMs = retryAfterMs;
   }
 }
 
-const sanitizeProviderMessage = (value) => {
+export const sanitizeFlutterwaveProviderMessage = (value) => {
   if (typeof value !== 'string') return null;
 
   const sanitized = value

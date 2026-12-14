@@ -46,6 +46,7 @@ test('provider reconciliation diagnostics retain safe error metadata without raw
     originalHttpStatus: 400,
     providerStatus: 'error',
     providerCode: 'FLW_BAD_REQUEST',
+    providerMessage: null,
     outcomeUnknown: true,
   });
 
@@ -56,6 +57,7 @@ test('provider reconciliation diagnostics retain safe error metadata without raw
     httpStatus: 400,
     providerStatus: 'error',
     providerCode: 'FLW_BAD_REQUEST',
+    providerMessage: null,
     outcomeUnknown: true,
     recordedAt: '2026-12-13T00:00:00.000Z',
   });
@@ -113,6 +115,7 @@ test('admin reconciliation error projection rejects unrecognized or sensitive me
     httpStatus: null,
     providerStatus: null,
     providerCode: null,
+    providerMessage: null,
     outcomeUnknown: false,
     operation: null,
     retryClass: null,

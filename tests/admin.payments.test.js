@@ -167,6 +167,8 @@ test('exposes safe reconciliation and webhook diagnostics to payment administrat
     status: 'FAILED',
     metadata: {
       localResolution: 'CHECKOUT_ABANDONED',
+      providerLookupResult: 'EMPTY',
+      reconciliationSearchCompleteAt: '2026-09-10T12:05:00.000Z',
       checkoutExpiresAt: '2026-09-10T12:00:00.000Z',
       checkoutSessionExpiredAt: '2026-09-10T12:02:00.000Z',
       providerStatus: 'pending',
@@ -216,7 +218,8 @@ test('exposes safe reconciliation and webhook diagnostics to payment administrat
     lastVerificationAt: '2026-09-10T12:05:00.000Z',
     reconciliationAttemptCount: 3,
     failureReason: 'provider_timeout',
-    locallyAbandoned: true,
+    locallyAbandoned: false,
+    reconciliationStatus: 'LOCALLY_FAILED_EMPTY_RESULT',
     checkoutExpiresAt: '2026-09-10T12:00:00.000Z',
     checkoutSessionExpiredAt: '2026-09-10T12:02:00.000Z',
     verificationMismatches: [{

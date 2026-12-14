@@ -1,8 +1,9 @@
+import { sanitizeFlutterwaveProviderMessage } from '../services/flutterwave.service.js';
+
 const safeAmount = (value) => {
   const amount = typeof value === 'string' || typeof value === 'number' ? String(value) : '';
   return /^\d{1,18}(?:\.\d{1,8})?$/.test(amount) ? amount : null;
 };
-
 const safeCurrency = (value) => {
   const currency = typeof value === 'string' ? value.trim().toUpperCase() : '';
   return /^[A-Z]{3}$/.test(currency) ? currency : null;
@@ -48,8 +49,15 @@ export const sanitizeSafeReconciliationError = (value) => (
         && /^[A-Z][A-Z_]{0,63}$/.test(value.providerCode)
         ? value.providerCode
         : null,
+      providerMessage: sanitizeFlutterwaveProviderMessage(value.providerMessage),
       outcomeUnknown: value.outcomeUnknown === true,
-      operation: ['SUBSCRIPTION_REFERENCE_LOOKUP', 'SUBSCRIPTION_TRANSACTION_VERIFY'].includes(value.operation)
+      operation: [
+        'SUBSCRIPTION_REFERENCE_LOOKUP',
+        'SUBSCRIPTION_TRANSACTION_VERIFY',
+        'CONTRACT_PAYMENT_RECONCILIATION',
+        'CONTRACT_REFERENCE_LOOKUP',
+        'CONTRACT_TRANSACTION_VERIFY',
+      ].includes(value.operation)
         ? value.operation
         : null,
       retryClass: ['TRANSIENT', 'DETERMINISTIC', 'INCONCLUSIVE'].includes(value.retryClass)
@@ -91,7 +99,13 @@ export const createSafeReconciliationError = (error, recordedAt = new Date(), {
     : Number.isInteger(error?.status)
       ? error.status
       : null;
-  const safeOperation = ['SUBSCRIPTION_REFERENCE_LOOKUP', 'SUBSCRIPTION_TRANSACTION_VERIFY'].includes(operation)
+  const safeOperation = [
+    'SUBSCRIPTION_REFERENCE_LOOKUP',
+    'SUBSCRIPTION_TRANSACTION_VERIFY',
+    'CONTRACT_PAYMENT_RECONCILIATION',
+    'CONTRACT_REFERENCE_LOOKUP',
+    'CONTRACT_TRANSACTION_VERIFY',
+  ].includes(operation)
     ? operation
     : null;
   const safeRetryClass = ['TRANSIENT', 'DETERMINISTIC', 'INCONCLUSIVE'].includes(retryClass)
@@ -109,6 +123,7 @@ export const createSafeReconciliationError = (error, recordedAt = new Date(), {
       && /^[A-Z][A-Z_]{0,63}$/.test(error.providerCode)
       ? error.providerCode
       : null,
+    providerMessage: sanitizeFlutterwaveProviderMessage(error?.providerMessage),
     outcomeUnknown: error?.outcomeUnknown === true,
     ...(safeOperation ? { operation: safeOperation } : {}),
     ...(safeRetryClass ? { retryClass: safeRetryClass } : {}),

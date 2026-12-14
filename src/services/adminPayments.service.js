@@ -1,4 +1,8 @@
 import { prisma } from '../config/database.js';
+import {
+  FLUTTERWAVE_CHECKOUT_SESSION_MS,
+  sanitizeFlutterwaveProviderMessage,
+} from './flutterwave.service.js';
 import { reconcileFlutterwaveContractReturn } from './contractPayment.service.js';
 import { verifySeekerSubscriptionPayment } from './seekerSubscription.service.js';
 import {
@@ -48,10 +52,82 @@ const paymentSelect = {
 
 const decimalToString = (value) => value?.toString() ?? '0.00';
 
+const safeReconciliationHistory = (history) => (
+  Array.isArray(history)
+    ? history.filter((entry) => entry && typeof entry === 'object')
+      .map((entry) => ({
+        event: [
+          'CHECKOUT_CREATED',
+          'CHECKOUT_ABANDONED',
+          'GRACE_ELAPSED',
+          'PROVIDER_LOOKUP_STARTED',
+          'PROVIDER_LOOKUP_EMPTY',
+          'PROVIDER_LOOKUP_INCOMPLETE',
+          'PROVIDER_TRANSACTION_FOUND',
+          'PROVIDER_ERROR',
+          'PROVIDER_PENDING',
+          'PAYMENT_PROVIDER_FAILED',
+          'PAYMENT_PROVIDER_CANCELLED',
+          'PAYMENT_RESOLVED_FAILED',
+          'PAYMENT_VERIFIED_SUCCESSFUL',
+          'PAYMENT_MANUAL_REVIEW',
+          'ADMIN_RETRY_REQUESTED',
+        ].includes(entry.event) ? entry.event : 'RECONCILIATION_EVENT',
+        at: typeof entry.at === 'string' && Number.isFinite(Date.parse(entry.at)) ? entry.at : null,
+        providerStatus: ['error', 'success', 'pending', 'processing', 'successful', 'failed', 'cancelled', 'canceled', 'expired'].includes(entry.providerStatus)
+          ? entry.providerStatus
+          : null,
+        httpStatus: Number.isInteger(entry.httpStatus) && entry.httpStatus >= 100 && entry.httpStatus <= 599
+          ? entry.httpStatus
+          : null,
+        providerMessage: sanitizeFlutterwaveProviderMessage(entry.providerMessage),
+        reason: typeof entry.reason === 'string' && /^[a-z0-9_.-]{1,100}$/i.test(entry.reason)
+          ? entry.reason
+          : null,
+      }))
+      .slice(-50)
+    : []
+);
+
 const mapPayment = (payment, webhookHistory = []) => {
   const contract = payment.escrow?.freelanceContract?.contract;
   const providerStatus = payment.metadata?.providerStatus;
   const failureReason = payment.metadata?.verificationFailure;
+  const reconciliationError = sanitizeSafeReconciliationError(payment.metadata?.reconciliationLastError);
+  const checkoutExpiry = Number.isFinite(Date.parse(payment.metadata?.checkoutExpiresAt))
+    ? Date.parse(payment.metadata.checkoutExpiresAt)
+    : payment.createdAt instanceof Date && payment.provider === 'FLUTTERWAVE'
+      ? payment.createdAt.getTime() + FLUTTERWAVE_CHECKOUT_SESSION_MS
+      : Number.NaN;
+  const cancellationRequestedAt = Date.parse(payment.metadata?.cancellationRequestedAt);
+  const abandonmentStartedAt = Number.isFinite(cancellationRequestedAt)
+    ? Math.max(checkoutExpiry, cancellationRequestedAt)
+    : checkoutExpiry;
+  const graceDeadline = Number.isFinite(abandonmentStartedAt) ? abandonmentStartedAt + 30 * 60 * 1000 : null;
+  const unresolvedStatus = ['PENDING', 'PROCESSING'].includes(payment.status);
+  const locallyResolvedEmpty = payment.status === 'FAILED'
+    && payment.metadata?.localResolution === 'CHECKOUT_ABANDONED'
+    && payment.metadata?.providerLookupResult === 'EMPTY';
+  const reconciliationStatus = payment.metadata?.manualReviewRequired === true
+    ? 'MANUAL_REVIEW'
+    : locallyResolvedEmpty
+      ? 'LOCALLY_FAILED_EMPTY_RESULT'
+      : payment.status === 'SUCCESSFUL'
+        ? 'PROVIDER_CONFIRMED_SUCCESS'
+        : payment.status === 'FAILED' && ['failed', 'cancelled', 'canceled', 'expired'].includes(String(providerStatus ?? '').toLowerCase())
+          ? 'PROVIDER_CONFIRMED_FAILURE'
+          : payment.metadata?.reconciliationAutoPaused === true
+            ? 'PERMANENT_ERROR_PAUSED'
+            : reconciliationError?.retryClass === 'TRANSIENT'
+              ? 'TEMPORARY_PROVIDER_ERROR'
+              : unresolvedStatus && graceDeadline !== null && Date.now() < graceDeadline
+                && checkoutExpiry <= Date.now()
+                ? 'ABANDONMENT_GRACE_PERIOD'
+                : unresolvedStatus && payment.metadata?.localResolution === 'CHECKOUT_ABANDONED'
+                  ? 'AWAITING_PROVIDER_VERIFICATION'
+                  : unresolvedStatus
+                    ? 'PROCESSING'
+                    : 'RESOLVED';
   return {
     id: payment.id,
     providerReference: payment.providerReference,
@@ -80,7 +156,29 @@ const mapPayment = (payment, webhookHistory = []) => {
       ? payment.metadata.additionalProviderTransactionIds.filter((id) => typeof id === 'string' && /^\d+$/.test(id))
       : [],
     verificationMismatches: sanitizePaymentVerificationMismatches(payment.metadata),
-    reconciliationLastError: sanitizeSafeReconciliationError(payment.metadata?.reconciliationLastError),
+    reconciliationLastError: reconciliationError,
+    reconciliationStatus,
+    reconciliationHistory: safeReconciliationHistory(payment.metadata?.reconciliationHistory),
+    checkoutStatus: payment.metadata?.localResolution === 'CHECKOUT_ABANDONED'
+      ? 'ABANDONED'
+      : payment.metadata?.checkoutSessionExpiredAt
+        || (typeof payment.metadata?.checkoutExpiresAt === 'string' && Date.parse(payment.metadata.checkoutExpiresAt) <= Date.now())
+        ? 'EXPIRED'
+        : payment.status === 'PENDING' || payment.status === 'PROCESSING'
+          ? 'ACTIVE'
+          : 'CLOSED',
+    localResolutionReason: typeof payment.metadata?.localResolutionReason === 'string'
+      && /^[a-z0-9_.-]{1,100}$/i.test(payment.metadata.localResolutionReason)
+      ? payment.metadata.localResolutionReason
+      : null,
+    localResolutionAt: typeof payment.metadata?.localResolutionAt === 'string'
+      && Number.isFinite(Date.parse(payment.metadata.localResolutionAt))
+      ? payment.metadata.localResolutionAt
+      : null,
+    abandonmentGraceElapsedAt: typeof payment.metadata?.abandonmentGraceElapsedAt === 'string'
+      && Number.isFinite(Date.parse(payment.metadata.abandonmentGraceElapsedAt))
+      ? payment.metadata.abandonmentGraceElapsedAt
+      : null,
     providerStatus: typeof providerStatus === 'string' && /^[a-z_]{1,30}$/i.test(providerStatus)
       ? providerStatus
       : null,
@@ -108,10 +206,12 @@ const mapPayment = (payment, webhookHistory = []) => {
       : 0,
     reconciliationEscalated: typeof payment.metadata?.reconciliationEscalatedAt === 'string'
       && Number.isFinite(Date.parse(payment.metadata.reconciliationEscalatedAt)),
+    reconciliationAutoPaused: payment.metadata?.reconciliationAutoPaused === true,
     failureReason: typeof failureReason === 'string' && /^[a-z0-9_.-]{1,100}$/i.test(failureReason)
       ? failureReason
       : null,
-    locallyAbandoned: payment.metadata?.localResolution === 'CHECKOUT_ABANDONED',
+    locallyAbandoned: payment.metadata?.localResolution === 'CHECKOUT_ABANDONED'
+      && ['PENDING', 'PROCESSING'].includes(payment.status),
     checkoutExpiresAt: typeof payment.metadata?.checkoutExpiresAt === 'string'
       && Number.isFinite(Date.parse(payment.metadata.checkoutExpiresAt))
       ? payment.metadata.checkoutExpiresAt
@@ -219,6 +319,7 @@ export const reconcileAdminFlutterwavePayment = async ({ paymentId, requestId })
       transactionId: true,
       userId: true,
       status: true,
+      metadata: true,
     },
   });
   if (!payment) throw new AdminPaymentReconciliationError('Payment record not found', 404);
@@ -226,6 +327,35 @@ export const reconcileAdminFlutterwavePayment = async ({ paymentId, requestId })
     || !['CONTRACT_FUNDING', 'SUBSCRIPTION'].includes(payment.paymentType)) {
     throw new AdminPaymentReconciliationError('This payment type cannot be reconciled through Flutterwave', 409);
   }
+
+  await prisma.$transaction(async (transaction) => {
+    await transaction.$queryRaw`
+      SELECT "id"
+      FROM "Payment"
+      WHERE "id" = ${payment.id}
+      FOR UPDATE
+    `;
+    const current = await transaction.payment.findUnique({
+      where: { id: payment.id },
+      select: { status: true, metadata: true },
+    });
+    if (!current) throw new AdminPaymentReconciliationError('Payment record disappeared before reconciliation', 409);
+    await transaction.payment.updateMany({
+      where: { id: payment.id, status: current.status },
+      data: {
+        metadata: {
+          ...(current.metadata ?? {}),
+          reconciliationAutoPaused: false,
+          reconciliationLeaseUntil: null,
+          reconciliationNextRetryAt: null,
+          reconciliationHistory: [
+            ...(Array.isArray(current.metadata?.reconciliationHistory) ? current.metadata.reconciliationHistory : []),
+            { event: 'ADMIN_RETRY_REQUESTED', at: new Date().toISOString(), requestId },
+          ].slice(-50),
+        },
+      },
+    });
+  });
 
   const transactionId = typeof payment.transactionId === 'string' && /^\d{1,32}$/.test(payment.transactionId)
     ? payment.transactionId

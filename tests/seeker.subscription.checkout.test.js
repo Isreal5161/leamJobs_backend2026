@@ -51,7 +51,8 @@ jest.unstable_mockModule('../src/services/flutterwave.service.js', () => ({
   FLUTTERWAVE_CHECKOUT_SESSION_MS: 15 * 60 * 1000,
   FLUTTERWAVE_CHECKOUT_SESSION_MINUTES: 15,
   FlutterwaveRequestError: class FlutterwaveRequestError extends Error {},
-  getFlutterwaveTransactionByReference: jest.fn().mockResolvedValue({ transactions: [], totalPages: 0 }),
+  sanitizeFlutterwaveProviderMessage: (value) => typeof value === 'string' ? value : null,
+  getFlutterwaveTransactionByReference: jest.fn().mockRejectedValue(Object.assign(new Error('endpoint not found'), { originalHttpStatus: 404 })),
   getFlutterwaveTransactionsByReference: jest.fn().mockResolvedValue({ transactions: [], totalPages: 1 }),
   getFlutterwaveBanks: jest.fn(),
   resolveFlutterwaveBankAccount: jest.fn(),
@@ -549,8 +550,8 @@ test('safe retry starts a new checkout only after final empty reconciliation of 
   });
   mockPrisma.payment.findMany
     .mockResolvedValueOnce([oldPayment])
-    .mockImplementationOnce(async () => [currentOldPayment])
-    .mockResolvedValueOnce([]);
+    .mockImplementationOnce(async () => [])
+    .mockImplementationOnce(async () => [{ metadata: currentOldPayment.metadata }]);
 
   const response = await request(app)
     .post('/api/seeker/subscriptions/checkout')
@@ -559,9 +560,10 @@ test('safe retry starts a new checkout only after final empty reconciliation of 
 
   expect(response.status).toBe(200);
   expect(getFlutterwaveTransactionByReference).toHaveBeenCalledWith(paymentProviderRef);
-  expect(currentOldPayment.status).toBe('PROCESSING');
+  expect(currentOldPayment.status).toBe('FAILED');
   expect(currentOldPayment.metadata).toMatchObject({
     localResolution: 'CHECKOUT_ABANDONED',
+    providerLookupResult: 'EMPTY',
     reconciliationSearchCompleteAt: expect.any(String),
   });
   expect(mockPrisma.payment.create).toHaveBeenCalledTimes(1);
@@ -602,6 +604,17 @@ test('checkout retry stays blocked when the last provider observation is still p
     .mockResolvedValueOnce([oldPayment])
     .mockImplementationOnce(async () => [currentOldPayment])
     .mockImplementationOnce(async () => [currentOldPayment]);
+  getFlutterwaveTransactionByReference.mockResolvedValueOnce({
+    transactions: [{ id: '123', tx_ref: paymentProviderRef }],
+    totalPages: 1,
+  });
+  verifyFlutterwaveTransaction.mockResolvedValueOnce({
+    id: '123',
+    tx_ref: paymentProviderRef,
+    amount: 49,
+    currency: 'NGN',
+    status: 'pending',
+  });
 
   const response = await request(app)
     .post('/api/seeker/subscriptions/checkout')
@@ -673,24 +686,16 @@ test('idempotency key cannot be reused by another user or for a different plan',
   expect(initializeFlutterwavePayment).not.toHaveBeenCalled();
 });
 
-test('scheduled subscription reconciliation selects bounded pending and terminal Flutterwave attempts', async () => {
+test('scheduled subscription reconciliation selects only due pending Flutterwave attempts', async () => {
   const result = await processPendingSeekerSubscriptionReconciliation({ batchSize: 3, now: new Date() });
 
   expect(result).toEqual({ processed: 0, pending: 0, terminal: 0, deferred: 0 });
-  expect(mockPrisma.payment.findMany).toHaveBeenCalledTimes(2);
+  expect(mockPrisma.payment.findMany).toHaveBeenCalledTimes(1);
   expect(mockPrisma.payment.findMany).toHaveBeenNthCalledWith(1, expect.objectContaining({
     where: expect.objectContaining({
       paymentType: 'SUBSCRIPTION',
       provider: 'FLUTTERWAVE',
       status: { in: ['PENDING', 'PROCESSING'] },
-    }),
-    take: 30,
-  }));
-  expect(mockPrisma.payment.findMany).toHaveBeenNthCalledWith(2, expect.objectContaining({
-    where: expect.objectContaining({
-      paymentType: 'SUBSCRIPTION',
-      provider: 'FLUTTERWAVE',
-      status: { in: ['FAILED', 'CANCELLED'] },
     }),
     take: 30,
   }));
@@ -712,7 +717,7 @@ test('scheduler defers reconciliation until the exponential retry time is due', 
   expect(verifyFlutterwaveTransaction).not.toHaveBeenCalled();
 });
 
-test('scheduled reconciliation marks an expired checkout locally abandoned without setting a failed payment status', async () => {
+test('scheduled reconciliation resolves an expired checkout after an authoritative empty lookup', async () => {
   const now = new Date();
   const abandonedCandidate = pendingPayment({
     createdAt: new Date(now.getTime() - (24 * 60 * 60 * 1000) - (16 * 60 * 1000)),
@@ -733,16 +738,15 @@ test('scheduled reconciliation marks an expired checkout locally abandoned witho
 
   expect(result).toEqual({ processed: 1, pending: 1, terminal: 0, deferred: 0 });
   expect(getFlutterwaveTransactionByReference).toHaveBeenCalledWith(paymentProviderRef);
-  expect(getFlutterwaveTransactionsByReference).toHaveBeenCalledWith(expect.objectContaining({
-    txRef: paymentProviderRef,
-  }));
+  expect(getFlutterwaveTransactionsByReference).not.toHaveBeenCalled();
   expect(mockPrisma.payment.updateMany).toHaveBeenCalledWith(expect.objectContaining({
     where: expect.objectContaining({ id: 'payment-1', status: 'PENDING' }),
     data: expect.objectContaining({
-      status: 'PROCESSING',
+      status: 'FAILED',
       metadata: expect.objectContaining({
         localResolution: 'CHECKOUT_ABANDONED',
-        localResolutionReason: 'checkout_expired_without_provider_transaction',
+        localResolutionReason: 'checkout_expired_no_provider_transaction',
+        providerLookupResult: 'EMPTY',
         reconciliationSearchCompleteAt: expect.any(String),
       }),
     }),
@@ -1049,14 +1053,14 @@ test('reference-only callback remains pending when Flutterwave transaction ID is
   }));
 });
 
-test('expired Flutterwave checkout remains PROCESSING when lookup is empty and records local abandonment', async () => {
+test('expired Flutterwave checkout becomes FAILED after grace and an authoritative empty lookup', async () => {
   const pending = pendingPayment({
-    createdAt: new Date(Date.now() - 20 * 60 * 1000),
+    createdAt: new Date(Date.now() - 60 * 60 * 1000),
     metadata: {
       ...pendingPayment().metadata,
       checkoutUrl: 'https://checkout.test',
-      checkoutInitializationStartedAt: new Date(Date.now() - 20 * 60 * 1000).toISOString(),
-      checkoutExpiresAt: new Date(Date.now() - 5 * 60 * 1000).toISOString(),
+      checkoutInitializationStartedAt: new Date(Date.now() - 60 * 60 * 1000).toISOString(),
+      checkoutExpiresAt: new Date(Date.now() - 45 * 60 * 1000).toISOString(),
     },
   });
   let status = 'PENDING';
@@ -1069,7 +1073,7 @@ test('expired Flutterwave checkout remains PROCESSING when lookup is empty and r
     return { count: 1 };
   });
   mockPrisma.subscription.updateMany.mockResolvedValue({ count: 1 });
-  getFlutterwaveTransactionsByReference.mockResolvedValue({ transactions: [], totalPages: 1 });
+  getFlutterwaveTransactionByReference.mockResolvedValueOnce({ transactions: [], totalPages: 0 });
 
   const response = await request(app)
     .post('/api/seeker/subscriptions/verify')
@@ -1078,29 +1082,59 @@ test('expired Flutterwave checkout remains PROCESSING when lookup is empty and r
 
   expect(response.status).toBe(200);
   expect(response.body.data).toMatchObject({
-    pending: true,
-    locallyAbandoned: true,
+    failed: true,
+    locallyAbandoned: false,
     payment: {
-      status: 'PROCESSING',
-      locallyAbandoned: true,
+      status: 'FAILED',
+      locallyAbandoned: false,
       checkoutSessionExpiredAt: expect.any(String),
     },
   });
-  expect(getFlutterwaveTransactionsByReference).toHaveBeenCalledWith(expect.objectContaining({
-    txRef: paymentProviderRef,
-    page: 1,
-  }));
+  expect(getFlutterwaveTransactionByReference).toHaveBeenCalledWith(paymentProviderRef);
   expect(mockPrisma.subscription.updateMany).toHaveBeenCalledWith(expect.objectContaining({
+    data: { status: 'FAILED' },
+  }));
+});
+
+test('an empty provider lookup during the 30-minute grace period leaves a subscription payment unresolved', async () => {
+  const pending = pendingPayment({
+    createdAt: new Date(Date.now() - 60 * 60 * 1000),
+    metadata: {
+      ...pendingPayment().metadata,
+      checkoutUrl: 'https://checkout.test',
+      checkoutExpiresAt: new Date(Date.now() - 15 * 60 * 1000).toISOString(),
+    },
+  });
+  let currentPayment = pending;
+  mockPrisma.payment.findFirst.mockResolvedValue(pending);
+  mockPrisma.payment.findUnique.mockImplementation(async () => currentPayment);
+  mockPrisma.payment.updateMany.mockImplementation(async ({ data }) => {
+    currentPayment = { ...currentPayment, ...data, status: data.status ?? currentPayment.status };
+    return { count: 1 };
+  });
+  getFlutterwaveTransactionByReference.mockResolvedValueOnce({ transactions: [], totalPages: 0 });
+
+  const result = await verifySubscriptionPayment({
+    userId: seekerId,
+    providerReference: paymentProviderRef,
+    forceReferenceLookup: true,
+  });
+
+  expect(result.pending).toBe(true);
+  expect(result.payment.status).toBe('PROCESSING');
+  expect(currentPayment.status).toBe('PROCESSING');
+  expect(currentPayment.metadata.localResolution).toBeUndefined();
+  expect(mockPrisma.subscription.updateMany).not.toHaveBeenCalledWith(expect.objectContaining({
     data: { status: 'FAILED' },
   }));
 });
 
 test('provider rate limits schedule a bounded retry and retain safe operation diagnostics', async () => {
   const pending = pendingPayment({
-    createdAt: new Date(Date.now() - 30 * 60 * 1000),
+    createdAt: new Date(Date.now() - 60 * 60 * 1000),
     metadata: {
       ...pendingPayment().metadata,
-      checkoutExpiresAt: new Date(Date.now() - 15 * 60 * 1000).toISOString(),
+      checkoutExpiresAt: new Date(Date.now() - 45 * 60 * 1000).toISOString(),
     },
   });
   let currentPayment = pending;
@@ -1140,12 +1174,12 @@ test('provider rate limits schedule a bounded retry and retain safe operation di
 
 test('reference reconciliation verifies all matching transactions and selects the successful one', async () => {
   const pending = pendingPayment({
-    createdAt: new Date(Date.now() - 20 * 60 * 1000),
+    createdAt: new Date(Date.now() - 60 * 60 * 1000),
     metadata: {
       ...pendingPayment().metadata,
       checkoutUrl: 'https://checkout.test',
-      checkoutInitializationStartedAt: new Date(Date.now() - 20 * 60 * 1000).toISOString(),
-      checkoutExpiresAt: new Date(Date.now() - 5 * 60 * 1000).toISOString(),
+      checkoutInitializationStartedAt: new Date(Date.now() - 60 * 60 * 1000).toISOString(),
+      checkoutExpiresAt: new Date(Date.now() - 45 * 60 * 1000).toISOString(),
     },
   });
   let currentPayment = pending;
@@ -1162,6 +1196,10 @@ test('reference reconciliation verifies all matching transactions and selects th
     ],
     totalPages: 1,
   });
+  getFlutterwaveTransactionByReference.mockRejectedValueOnce(Object.assign(
+    new Error('reference endpoint not supported'),
+    { originalHttpStatus: 404 },
+  ));
   verifyFlutterwaveTransaction.mockImplementation(async (id) => ({
     id: Number(id),
     tx_ref: paymentProviderRef,
@@ -1220,6 +1258,10 @@ test('historical reference search uses bounded contiguous windows, paginates, an
     }
     return { transactions: [], totalPages: 0 };
   });
+  getFlutterwaveTransactionByReference.mockRejectedValueOnce(Object.assign(
+    new Error('reference endpoint not supported'),
+    { originalHttpStatus: 404 },
+  ));
   verifyFlutterwaveTransaction.mockResolvedValue({
     id: 123,
     tx_ref: paymentProviderRef,
@@ -1251,12 +1293,12 @@ test('historical reference search uses bounded contiguous windows, paginates, an
 
 test('multiple successful reference matches activate once and flag additional charges for review', async () => {
   const pending = pendingPayment({
-    createdAt: new Date(Date.now() - 20 * 60 * 1000),
+    createdAt: new Date(Date.now() - 60 * 60 * 1000),
     metadata: {
       ...pendingPayment().metadata,
       checkoutUrl: 'https://checkout.test',
-      checkoutInitializationStartedAt: new Date(Date.now() - 20 * 60 * 1000).toISOString(),
-      checkoutExpiresAt: new Date(Date.now() - 5 * 60 * 1000).toISOString(),
+      checkoutInitializationStartedAt: new Date(Date.now() - 60 * 60 * 1000).toISOString(),
+      checkoutExpiresAt: new Date(Date.now() - 45 * 60 * 1000).toISOString(),
     },
   });
   let currentPayment = pending;
@@ -1273,6 +1315,10 @@ test('multiple successful reference matches activate once and flag additional ch
     ],
     totalPages: 1,
   });
+  getFlutterwaveTransactionByReference.mockRejectedValueOnce(Object.assign(
+    new Error('reference endpoint not supported'),
+    { originalHttpStatus: 404 },
+  ));
   verifyFlutterwaveTransaction.mockImplementation(async (id) => ({
     id: Number(id),
     tx_ref: paymentProviderRef,
