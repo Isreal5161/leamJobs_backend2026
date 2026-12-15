@@ -101,9 +101,9 @@ const mapPayment = (payment, webhookHistory = []) => {
       : Number.NaN;
   const cancellationRequestedAt = Date.parse(payment.metadata?.cancellationRequestedAt);
   const abandonmentStartedAt = Number.isFinite(cancellationRequestedAt)
-    ? Math.max(checkoutExpiry, cancellationRequestedAt)
+    ? cancellationRequestedAt
     : checkoutExpiry;
-  const graceDeadline = Number.isFinite(abandonmentStartedAt) ? abandonmentStartedAt + 30 * 60 * 1000 : null;
+  const graceDeadline = Number.isFinite(abandonmentStartedAt) ? abandonmentStartedAt + 5 * 60 * 1000 : null;
   const unresolvedStatus = ['PENDING', 'PROCESSING'].includes(payment.status);
   const locallyResolvedEmpty = payment.status === 'FAILED'
     && payment.metadata?.localResolution === 'CHECKOUT_ABANDONED'
@@ -121,7 +121,8 @@ const mapPayment = (payment, webhookHistory = []) => {
             : reconciliationError?.retryClass === 'TRANSIENT'
               ? 'TEMPORARY_PROVIDER_ERROR'
               : unresolvedStatus && graceDeadline !== null && Date.now() < graceDeadline
-                && checkoutExpiry <= Date.now()
+                && ((Number.isFinite(cancellationRequestedAt) && cancellationRequestedAt <= Date.now())
+                  || checkoutExpiry <= Date.now())
                 ? 'ABANDONMENT_GRACE_PERIOD'
                 : unresolvedStatus && payment.metadata?.localResolution === 'CHECKOUT_ABANDONED'
                   ? 'AWAITING_PROVIDER_VERIFICATION'

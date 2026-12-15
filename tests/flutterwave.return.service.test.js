@@ -5,6 +5,8 @@ process.env.NODE_ENV = 'test';
 const mockPrisma = { payment: { findUnique: jest.fn() } };
 const mockReconcileFlutterwaveContractReturn = jest.fn();
 const mockVerifySeekerSubscriptionPayment = jest.fn();
+const mockRecordContractCancellationRequest = jest.fn();
+const mockRecordSubscriptionCancellationRequest = jest.fn();
 
 class MockContractNotFoundError extends Error {
   constructor() {
@@ -32,10 +34,12 @@ jest.unstable_mockModule('../src/services/contractPayment.service.js', () => ({
   ContractNotFoundError: MockContractNotFoundError,
   ContractPaymentError: MockContractPaymentError,
   reconcileFlutterwaveContractReturn: mockReconcileFlutterwaveContractReturn,
+  recordFlutterwaveContractCancellationRequest: mockRecordContractCancellationRequest,
 }));
 jest.unstable_mockModule('../src/services/seekerSubscription.service.js', () => ({
   SeekerSubscriptionError: MockSeekerSubscriptionError,
   verifySeekerSubscriptionPayment: mockVerifySeekerSubscriptionPayment,
+  recordFlutterwaveSubscriptionCancellationRequest: mockRecordSubscriptionCancellationRequest,
 }));
 
 const { FlutterwaveReturnError, reconcileFlutterwaveReturn } = await import('../src/services/flutterwaveReturn.service.js');
@@ -78,6 +82,8 @@ beforeEach(() => {
   jest.clearAllMocks();
   mockVerifySeekerSubscriptionPayment.mockResolvedValue({ payment: { status: 'PROCESSING' }, pending: true });
   mockReconcileFlutterwaveContractReturn.mockResolvedValue({ payment: { status: 'PROCESSING' }, pending: true });
+  mockRecordContractCancellationRequest.mockResolvedValue({ recorded: true, newlyRecorded: false });
+  mockRecordSubscriptionCancellationRequest.mockResolvedValue({ recorded: true, newlyRecorded: false });
 });
 
 test('subscription return reconciles as the stored owner even without a transaction ID', async () => {
@@ -96,8 +102,24 @@ test('subscription return reconciles as the stored owner even without a transact
     returnFailureState: true,
     recordCancelledPaymentForReview: true,
     forceReferenceLookup: true,
-    forceReconciliation: true,
   });
+});
+
+test('cancelled subscription return records cancellation intent before immediate provider verification', async () => {
+  mockPrisma.payment.findUnique.mockResolvedValue(subscriptionPayment());
+  mockRecordSubscriptionCancellationRequest.mockResolvedValue({ recorded: true, newlyRecorded: true });
+
+  await reconcileFlutterwaveReturn({
+    providerReference: 'leamjobs_sub_123',
+    returnStatus: 'cancelled',
+  });
+
+  expect(mockRecordSubscriptionCancellationRequest).toHaveBeenCalledWith('payment-subscription-1');
+  expect(mockVerifySeekerSubscriptionPayment).toHaveBeenCalledWith(expect.objectContaining({
+    providerReference: 'leamjobs_sub_123',
+    forceReferenceLookup: true,
+    forceRetry: true,
+  }));
 });
 
 test('subscription return verifies a supplied numeric transaction ID with Flutterwave', async () => {
@@ -138,6 +160,23 @@ test('contract return searches Flutterwave by reference if the callback has no t
   expect(mockReconcileFlutterwaveContractReturn).toHaveBeenCalledWith({
     providerReference: 'leamjobs_contract_123',
     transactionId: undefined,
+  });
+});
+
+test('cancelled contract return records cancellation intent before immediate provider reconciliation', async () => {
+  mockPrisma.payment.findUnique.mockResolvedValue(contractPayment());
+  mockRecordContractCancellationRequest.mockResolvedValue({ recorded: true, newlyRecorded: true });
+
+  await reconcileFlutterwaveReturn({
+    providerReference: 'leamjobs_contract_123',
+    returnStatus: 'canceled',
+  });
+
+  expect(mockRecordContractCancellationRequest).toHaveBeenCalledWith('payment-contract-1');
+  expect(mockReconcileFlutterwaveContractReturn).toHaveBeenCalledWith({
+    providerReference: 'leamjobs_contract_123',
+    transactionId: undefined,
+    forceReconciliation: true,
   });
 });
 

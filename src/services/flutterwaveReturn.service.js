@@ -1,7 +1,15 @@
 import { prisma } from '../config/database.js';
-import { ContractPaymentError, reconcileFlutterwaveContractReturn } from './contractPayment.service.js';
+import {
+  ContractPaymentError,
+  reconcileFlutterwaveContractReturn,
+  recordFlutterwaveContractCancellationRequest,
+} from './contractPayment.service.js';
 import { ContractNotFoundError } from './contract.service.js';
-import { SeekerSubscriptionError, verifySeekerSubscriptionPayment } from './seekerSubscription.service.js';
+import {
+  SeekerSubscriptionError,
+  recordFlutterwaveSubscriptionCancellationRequest,
+  verifySeekerSubscriptionPayment,
+} from './seekerSubscription.service.js';
 
 export class FlutterwaveReturnError extends Error {
   constructor(message, status = 404) {
@@ -97,12 +105,19 @@ export const reconcileFlutterwaveReturn = async ({ providerReference, transactio
   const verifiedTransactionId = typeof transactionId === 'string' && /^\d+$/.test(transactionId)
     ? transactionId
     : undefined;
+  const cancellationRequested = ['cancelled', 'canceled'].includes(returnStatus);
   try {
     if (payment.paymentType === 'SUBSCRIPTION') {
       if (!payment.subscription
         || payment.subscriptionId !== payment.subscription.id
         || payment.subscription.userId !== payment.userId) {
         throw new FlutterwaveReturnError('Payment return could not be matched');
+      }
+      const cancellation = cancellationRequested
+        ? await recordFlutterwaveSubscriptionCancellationRequest(payment.id)
+        : { recorded: false, newlyRecorded: false };
+      if (cancellationRequested && !cancellation.recorded) {
+        throw new SeekerSubscriptionError('Subscription cancellation could not be recorded for this payment', 409);
       }
       await verifySeekerSubscriptionPayment({
         userId: payment.userId,
@@ -111,10 +126,20 @@ export const reconcileFlutterwaveReturn = async ({ providerReference, transactio
         returnFailureState: true,
         recordCancelledPaymentForReview: true,
         forceReferenceLookup: !verifiedTransactionId,
-        forceReconciliation: true,
+        ...(cancellation.newlyRecorded ? { forceRetry: true } : {}),
       });
     } else {
-      await reconcileFlutterwaveContractReturn({ providerReference, transactionId: verifiedTransactionId });
+      const cancellation = cancellationRequested
+        ? await recordFlutterwaveContractCancellationRequest(payment.id)
+        : { recorded: false, newlyRecorded: false };
+      if (cancellationRequested && !cancellation.recorded) {
+        throw new ContractPaymentError('Contract cancellation could not be recorded for this payment', 409);
+      }
+      await reconcileFlutterwaveContractReturn({
+        providerReference,
+        transactionId: verifiedTransactionId,
+        ...(cancellation.newlyRecorded ? { forceReconciliation: true } : {}),
+      });
     }
   } catch (error) {
     if (!isReconciliationError(error)) throw error;

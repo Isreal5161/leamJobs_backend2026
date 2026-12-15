@@ -120,7 +120,7 @@ const INITIALIZATION_CLAIM_KEY = 'checkoutInitialization';
 const MAX_WEBHOOK_ATTEMPTS = 6;
 const WEBHOOK_LEASE_MS = 15 * 60 * 1000;
 const WEBHOOK_RETRY_DELAYS_MS = [60_000, 5 * 60_000, 30 * 60_000, 2 * 60 * 60_000, 12 * 60 * 60_000];
-const PAYMENT_RECONCILIATION_GRACE_MS = 30 * 60 * 1000;
+const PAYMENT_RECONCILIATION_GRACE_MS = 5 * 60 * 1000;
 const PAYMENT_RECONCILIATION_LEASE_MS = 2 * 60 * 1000;
 const PAYMENT_RECONCILIATION_BASE_DELAY_MS = 60 * 1000;
 // Retries are 1, 2, 4, 8, then 15 minutes; after eight attempts unresolved payments may wait up to one hour.
@@ -947,6 +947,7 @@ export const verifyContractPayment = async ({
   webhookClaim = null,
   expectedProvider,
   reconciliationClaimed = false,
+  forceReconciliation = false,
 }) => {
   const foundPayment = await findPaymentForVerification({ contractId, employerId, providerReference });
   const contract = foundPayment.contract;
@@ -1024,7 +1025,7 @@ export const verifyContractPayment = async ({
     };
   }
   if (!webhookClaim && !reconciliationClaimed && ['PENDING', 'PROCESSING'].includes(payment.status)) {
-    const claim = await recordContractPaymentReconciliationAttempt(payment);
+    const claim = await recordContractPaymentReconciliationAttempt(payment, { force: forceReconciliation });
     if (!claim) {
       return {
         payment: paymentResponse(payment),
@@ -1168,6 +1169,15 @@ export const verifyContractPayment = async ({
     `;
     await assertWebhookClaim(transaction, webhookClaim);
     const locked = await transaction.payment.findUnique({ where: { id: payment.id }, select: { ...paymentSelect, escrowId: true } });
+    const conflictingPayment = await transaction.payment.findFirst({
+      where: {
+        escrowId: payment.escrowId,
+        paymentType: 'CONTRACT_FUNDING',
+        id: { not: payment.id },
+        status: { in: ['PENDING', 'PROCESSING', 'SUCCESSFUL'] },
+      },
+      select: { id: true, status: true },
+    });
     const escrow = await transaction.escrow.findUnique({
       where: { id: payment.escrowId },
       select: { id: true, status: true, currency: true, grossAmount: true, platformFeeAmount: true, seekerNetAmount: true },
@@ -1197,13 +1207,16 @@ export const verifyContractPayment = async ({
     const contractCanReceiveFunding = !lockedContract.employerArchivedAt
       && (lockedContract.type === 'CONTRACT_PROJECT'
         ? lockedContract.status === 'PENDING'
-        : lockedContract.type === 'FREELANCE_PROJECT' && ['PENDING', 'ACTIVE'].includes(lockedContract.status));
+        : lockedContract.type === 'FREELANCE_PROJECT' && ['PENDING', 'ACTIVE'].includes(lockedContract.status))
+      && !conflictingPayment;
     const escrowCanReceiveFunding = ['UNFUNDED', 'FUNDING'].includes(escrow.status);
     const paymentMatchesEscrow = new Prisma.Decimal(locked.amount).eq(expectedPaymentAmount);
 
     if (!contractCanReceiveFunding || !escrowCanReceiveFunding || !paymentMatchesEscrow) {
       const manualReviewReason = !contractCanReceiveFunding
-        ? 'CONTRACT_NOT_FUNDABLE'
+        ? conflictingPayment
+          ? 'CONFLICTING_CONTRACT_PAYMENT_ATTEMPT'
+          : 'CONTRACT_NOT_FUNDABLE'
         : !escrowCanReceiveFunding
           ? 'ESCROW_ALREADY_FUNDED_OR_CLOSED'
           : 'PAYMENT_AMOUNT_MISMATCH';
@@ -1470,10 +1483,10 @@ const employerPaymentStatusResponse = (snapshot, providerMessage) => {
       ? 'Cancellation was requested, but the provider has not confirmed the final transaction state. Check again before trying another payment.'
       : payment.status === 'FAILED'
         && isSafelyResolvedAbandonedPayment(payment)
-        ? 'The checkout expired and Flutterwave returned a valid empty result after the 30-minute grace period. This attempt is resolved as failed; you can safely start a new payment.'
+        ? 'Flutterwave returned a valid empty result after the 5-minute safety grace period. This attempt is resolved as failed; you can safely start a new payment.'
       : payment.status === 'CANCELLED'
         && isSafelyResolvedAbandonedPayment(payment)
-        ? 'The checkout expired and Flutterwave returned a valid empty result after the 30-minute grace period. This attempt is resolved; you can safely start a new payment.'
+        ? 'Flutterwave returned a valid empty result after the 5-minute safety grace period. This attempt is resolved; you can safely start a new payment.'
       : payment.metadata?.localResolution === 'CHECKOUT_ABANDONED'
         ? 'The checkout expired and no provider transaction was found. The payment outcome is still unconfirmed; do not retry. Reconciliation will continue, or an administrator can investigate.'
       : payment.metadata?.checkoutSessionExpiredAt
@@ -1531,7 +1544,7 @@ const checkoutAbandonmentGraceDeadline = (payment) => {
       ? payment.createdAt.getTime() + FLUTTERWAVE_CHECKOUT_SESSION_MS
       : Number.POSITIVE_INFINITY;
   const cancellationAt = Date.parse(payment.metadata?.cancellationRequestedAt);
-  const abandonedAt = Number.isFinite(cancellationAt) ? Math.max(expiresAt, cancellationAt) : expiresAt;
+  const abandonedAt = Number.isFinite(cancellationAt) ? cancellationAt : expiresAt;
   return abandonedAt + PAYMENT_RECONCILIATION_GRACE_MS;
 };
 
@@ -1541,6 +1554,41 @@ const isFlutterwaveCheckoutExpired = (payment, now) => (
   && !providerTransactionForPayment(payment)
   && checkoutAbandonmentGraceDeadline(payment) <= now.getTime()
 );
+
+export const recordFlutterwaveContractCancellationRequest = async (paymentId) => prisma.$transaction(async (transaction) => {
+  await transaction.$queryRaw`
+    SELECT "id"
+    FROM "Payment"
+    WHERE "id" = ${paymentId}
+    FOR UPDATE
+  `;
+  const current = await transaction.payment.findUnique({ where: { id: paymentId }, select: paymentSelect });
+  if (!current
+    || current.provider !== 'FLUTTERWAVE'
+    || current.paymentType !== 'CONTRACT_FUNDING') return { recorded: false, newlyRecorded: false };
+  if (!['PENDING', 'PROCESSING'].includes(current.status)) {
+    return { recorded: true, newlyRecorded: false };
+  }
+  const existingCancellationAt = Date.parse(current.metadata?.cancellationRequestedAt);
+  if (current.status === 'PROCESSING'
+    && current.metadata?.cancellationProviderReconciliationPending === true
+    && Number.isFinite(existingCancellationAt)) return { recorded: true, newlyRecorded: false };
+  const now = new Date().toISOString();
+  const updated = await transaction.payment.updateMany({
+    where: { id: current.id, status: current.status },
+    data: {
+      status: 'PROCESSING',
+      metadata: {
+        ...(current.metadata ?? {}),
+        cancellationRequestedAt: Number.isFinite(existingCancellationAt)
+          ? current.metadata.cancellationRequestedAt
+          : now,
+        cancellationProviderReconciliationPending: true,
+      },
+    },
+  });
+  return { recorded: updated.count === 1, newlyRecorded: updated.count === 1 };
+});
 
 const recordAdditionalFlutterwaveSuccesses = async (paymentId, primaryTransactionId, additionalTransactionIds) => prisma.$transaction(async (transaction) => {
   await transaction.$queryRaw`
@@ -1578,7 +1626,7 @@ const recordAdditionalFlutterwaveSuccesses = async (paymentId, primaryTransactio
   });
 });
 
-const recordContractPaymentReconciliationAttempt = async (payment) => {
+const recordContractPaymentReconciliationAttempt = async (payment, { force = false } = {}) => {
   return prisma.$transaction(async (transaction) => {
     if (typeof payment.metadata?.contractId === 'string') {
       await transaction.$queryRaw`
@@ -1607,7 +1655,7 @@ const recordContractPaymentReconciliationAttempt = async (payment) => {
     const nextRetryAt = contractPaymentNextRetryAt(current.metadata, now.getTime());
     if (current.metadata?.reconciliationAutoPaused === true
       || (Number.isFinite(leaseUntil) && leaseUntil > now.getTime())
-      || (Number.isFinite(nextRetryAt) && nextRetryAt > now.getTime())) return false;
+      || (!force && Number.isFinite(nextRetryAt) && nextRetryAt > now.getTime())) return false;
     const attemptCount = Number.isSafeInteger(current.metadata?.reconciliationAttemptCount)
       ? current.metadata.reconciliationAttemptCount + 1
       : 1;
@@ -1702,10 +1750,13 @@ const reconcileFlutterwavePaymentByReference = async ({
   providerReference,
   payment,
   now,
+  forceReconciliation = false,
 }) => {
   const canReconcile = ['PENDING', 'PROCESSING'].includes(payment.status)
     || isAbandonedTerminalPayment(payment);
-  const claim = canReconcile ? await recordContractPaymentReconciliationAttempt(payment) : null;
+  const claim = canReconcile
+    ? await recordContractPaymentReconciliationAttempt(payment, { force: forceReconciliation })
+    : null;
   if (!claim) return { payment: paymentResponse(payment), pending: true };
   const reconciliationClaimed = true;
   payment = { ...payment, status: claim.status, metadata: claim.metadata };
@@ -1846,6 +1897,9 @@ const reconcileFlutterwavePaymentByReference = async ({
     const checkoutExpiresAt = Number.isFinite(Date.parse(lookupMetadata.checkoutExpiresAt))
       ? Date.parse(lookupMetadata.checkoutExpiresAt)
       : payment.createdAt.getTime() + FLUTTERWAVE_CHECKOUT_SESSION_MS;
+    const checkoutSessionExpiredAt = checkoutExpiresAt <= resolutionAt.getTime()
+      ? payment.metadata?.checkoutSessionExpiredAt ?? new Date(checkoutExpiresAt).toISOString()
+      : payment.metadata?.checkoutSessionExpiredAt;
     const abandonedPayment = await transitionPaymentStatus(payment, 'FAILED', {
       ...lookupMetadata,
       localResolution: 'CHECKOUT_ABANDONED',
@@ -1854,8 +1908,7 @@ const reconcileFlutterwavePaymentByReference = async ({
       providerLookupResult: 'EMPTY',
       abandonmentGraceElapsedAt: new Date(graceElapsedAt).toISOString(),
       cancellationProviderReconciliationPending: false,
-      checkoutSessionExpiredAt: payment.metadata?.checkoutSessionExpiredAt
-        ?? new Date(checkoutExpiresAt).toISOString(),
+      ...(checkoutSessionExpiredAt ? { checkoutSessionExpiredAt } : {}),
       reconciliationNextRetryAt: null,
       reconciliationAutoPaused: false,
       [INITIALIZATION_CLAIM_KEY]: null,
@@ -1931,7 +1984,7 @@ const reconcileFlutterwavePaymentByReference = async ({
   return result;
 };
 
-export const reconcileFlutterwaveContractReturn = async ({ providerReference, transactionId }) => {
+export const reconcileFlutterwaveContractReturn = async ({ providerReference, transactionId, forceReconciliation = false }) => {
   const { contract, payment } = await findPaymentForVerification({ providerReference });
   if (payment.provider !== 'FLUTTERWAVE' || payment.paymentType !== 'CONTRACT_FUNDING') {
     throw new ContractNotFoundError();
@@ -1943,6 +1996,7 @@ export const reconcileFlutterwaveContractReturn = async ({ providerReference, tr
       providerReference,
       transactionId,
       expectedProvider: 'FLUTTERWAVE',
+      forceReconciliation,
     });
   }
   return reconcileFlutterwavePaymentByReference({
@@ -1951,6 +2005,7 @@ export const reconcileFlutterwaveContractReturn = async ({ providerReference, tr
     providerReference,
     payment,
     now: new Date(),
+    forceReconciliation,
   });
 };
 
@@ -1959,6 +2014,7 @@ export const getEmployerContractPaymentStatus = async ({
   employerId,
   providerReference,
   transactionId,
+  forceReconciliation = false,
 }) => {
   if (typeof providerReference !== 'string' || !providerReference.trim()) {
     throw new ContractPaymentError('Payment reference is required', 400);
@@ -1985,6 +2041,7 @@ export const getEmployerContractPaymentStatus = async ({
           employerId,
           providerReference,
           transactionId: providerTransactionId,
+          forceReconciliation,
         })
         : await reconcileFlutterwavePaymentByReference({
           contractId,
@@ -1992,6 +2049,7 @@ export const getEmployerContractPaymentStatus = async ({
           providerReference,
           payment: snapshot.payment,
           now: new Date(),
+          forceReconciliation,
         });
       if (snapshot.payment.metadata?.localResolution === 'CHECKOUT_ABANDONED'
         || verified.locallyAbandoned
@@ -2029,26 +2087,19 @@ export const cancelEmployerContractPayment = async ({
   const initialSnapshot = await readEmployerContractPaymentSnapshot({ contractId, employerId, providerReference });
   const providerTransactionId = providerTransactionForPayment(initialSnapshot.payment, transactionId);
 
-  if (initialSnapshot.payment.status === 'PROCESSING'
-    && initialSnapshot.payment.provider === 'FLUTTERWAVE') {
-    if (!providerTransactionId
-      && initialSnapshot.payment.metadata?.cancellationProviderReconciliationPending !== true) {
-      await prisma.payment.updateMany({
-        where: { id: initialSnapshot.payment.id, status: 'PROCESSING' },
-        data: {
-          metadata: {
-            ...(initialSnapshot.payment.metadata ?? {}),
-            cancellationRequestedAt: new Date().toISOString(),
-            cancellationProviderReconciliationPending: true,
-          },
-        },
-      });
+  if (initialSnapshot.payment.provider === 'FLUTTERWAVE'
+    && ['PENDING', 'PROCESSING'].includes(initialSnapshot.payment.status)) {
+    const cancellation = await recordFlutterwaveContractCancellationRequest(initialSnapshot.payment.id);
+    if (!cancellation.recorded) {
+      const currentSnapshot = await readEmployerContractPaymentSnapshot({ contractId, employerId, providerReference });
+      return employerPaymentStatusResponse(currentSnapshot);
     }
     return getEmployerContractPaymentStatus({
       contractId,
       employerId,
       providerReference,
       ...(providerTransactionId ? { transactionId: providerTransactionId } : {}),
+      forceReconciliation: cancellation.newlyRecorded,
     });
   }
   if (initialSnapshot.payment.status !== 'PENDING') {
@@ -2399,7 +2450,7 @@ export const getPaystackContractReturnUrl = async (reference) => {
 
 export const processPendingContractPaymentReconciliation = async ({ batchSize = 50, now = new Date() } = {}) => {
   const limit = Number.isInteger(batchSize) ? Math.min(Math.max(batchSize, 1), 100) : 50;
-  const staleBefore = new Date(now.getTime() - PAYMENT_RECONCILIATION_GRACE_MS);
+  const staleBefore = new Date(now.getTime() - 30 * 1000);
   const expiredCheckoutBefore = new Date(now.getTime() - FLUTTERWAVE_CHECKOUT_SESSION_MS - PAYMENT_RECONCILIATION_GRACE_MS);
   const queriedPayments = await prisma.$queryRaw`
     SELECT "id", "provider", "providerReference", "transactionId", "metadata",
@@ -2430,6 +2481,9 @@ export const processPendingContractPaymentReconciliation = async ({ batchSize = 
             "metadata"->>'providerLookupResult' IS DISTINCT FROM 'EMPTY'
             OR "metadata"->>'reconciliationSearchCompleteAt' IS NULL
             OR "metadata"->>'abandonmentGraceElapsedAt' IS NULL
+            OR COALESCE("metadata"->>'reconciliationSearchCompleteAt', '') !~ '^[0-9]{4}-[0-9]{2}-[0-9]{2}T'
+            OR COALESCE("metadata"->>'abandonmentGraceElapsedAt', '') !~ '^[0-9]{4}-[0-9]{2}-[0-9]{2}T'
+            OR "metadata"->>'abandonmentGraceElapsedAt' > ${now.toISOString()}
           )
         )
       )
