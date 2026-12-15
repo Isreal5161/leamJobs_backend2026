@@ -49,6 +49,33 @@ const paymentSelect = {
   createdAt: true,
 };
 
+const isSafelyResolvedAbandonedPayment = (payment) => {
+  if (payment.provider !== 'FLUTTERWAVE') return false;
+  const searchCompleteAt = Date.parse(payment.metadata?.reconciliationSearchCompleteAt);
+  const graceElapsedAt = Date.parse(payment.metadata?.abandonmentGraceElapsedAt);
+  const graceDeadline = checkoutAbandonmentGraceDeadline(payment);
+  const reconciliationLeaseUntil = Date.parse(payment.metadata?.reconciliationLeaseUntil);
+  return ['FAILED', 'CANCELLED'].includes(payment.status)
+    && payment.metadata?.localResolution === 'CHECKOUT_ABANDONED'
+    && payment.metadata?.providerLookupResult === 'EMPTY'
+    && Number.isFinite(searchCompleteAt)
+    && Number.isFinite(graceElapsedAt)
+    && Number.isFinite(graceDeadline)
+    && searchCompleteAt >= graceDeadline
+    && searchCompleteAt >= graceElapsedAt
+    && searchCompleteAt <= Date.now()
+    && graceElapsedAt >= graceDeadline
+    && graceElapsedAt <= Date.now()
+    && (payment.metadata?.reconciliationLastError === null
+      || payment.metadata?.reconciliationLastError === undefined)
+    && payment.metadata?.reconciliationAutoPaused !== true
+    && payment.metadata?.manualReviewRequired !== true
+    && (!Number.isFinite(reconciliationLeaseUntil) || reconciliationLeaseUntil <= Date.now())
+    && !payment.metadata?.[INITIALIZATION_CLAIM_KEY]
+    && !payment.transactionId
+    && !payment.metadata?.providerTransactionId;
+};
+
 const paymentResponse = (payment) => ({
   id: payment.id,
   providerReference: payment.providerReference,
@@ -63,7 +90,8 @@ const paymentResponse = (payment) => ({
     ?? (payment.provider === 'FLUTTERWAVE' && payment.createdAt instanceof Date
       ? new Date(payment.createdAt.getTime() + FLUTTERWAVE_CHECKOUT_SESSION_MS).toISOString()
       : null),
-  cancellationRequested: payment.metadata?.cancellationProviderReconciliationPending === true,
+  cancellationRequested: payment.metadata?.cancellationProviderReconciliationPending === true
+    && !isSafelyResolvedAbandonedPayment(payment),
   checkoutSessionExpiredAt: payment.metadata?.checkoutSessionExpiredAt ?? null,
   providerCancellationConfirmed: ['cancelled', 'canceled'].includes(
     String(payment.metadata?.providerStatus ?? '').toLowerCase(),
@@ -77,15 +105,6 @@ const paymentResponse = (payment) => ({
   verifiedAt: payment.verifiedAt,
   createdAt: payment.createdAt,
 });
-
-const isSafelyResolvedAbandonedPayment = (payment) => (
-  ['FAILED', 'CANCELLED'].includes(payment.status)
-  && payment.metadata?.localResolution === 'CHECKOUT_ABANDONED'
-  && payment.metadata?.providerLookupResult === 'EMPTY'
-  && Number.isFinite(Date.parse(payment.metadata?.reconciliationSearchCompleteAt))
-  && Number.isFinite(Date.parse(payment.metadata?.abandonmentGraceElapsedAt))
-  && Date.parse(payment.metadata.abandonmentGraceElapsedAt) <= Date.now()
-);
 
 const isAbandonedTerminalPayment = (payment) => (
   ['FAILED', 'CANCELLED'].includes(payment.status)
@@ -296,7 +315,16 @@ export const initializeContractPayment = async ({ contractId, employerId, idempo
     assertPaymentContract(contract, employerId);
     assertCollectionCurrencyEnabled(contract.freelanceDetails.currency);
     if (contract.freelanceDetails.escrow.payments.some((payment) => (
+      payment.metadata?.manualReviewRequired === true
+    ))) {
+      throw new ContractPaymentError(
+        'A previous payment requires administrator review. Do not start another payment until it is resolved.',
+        409,
+      );
+    }
+    if (contract.freelanceDetails.escrow.payments.some((payment) => (
       payment.metadata?.cancellationProviderReconciliationPending === true
+      && !isSafelyResolvedAbandonedPayment(payment)
     ))) {
       throw new ContractPaymentError('A previous payment attempt is still awaiting provider reconciliation', 409);
     }
@@ -792,6 +820,14 @@ const assertWebhookClaim = async (transaction, webhookClaim) => {
 };
 
 const transitionPaymentStatus = async (payment, status, metadata, webhookClaim = null) => prisma.$transaction(async (transaction) => {
+  if (typeof payment.metadata?.contractId === 'string') {
+    await transaction.$queryRaw`
+      SELECT "id"
+      FROM "Contract"
+      WHERE "id" = ${payment.metadata.contractId}
+      FOR UPDATE
+    `;
+  }
   await transaction.$queryRaw`
     SELECT "id"
     FROM "Escrow"
@@ -1379,13 +1415,31 @@ const employerPaymentStatusResponse = (snapshot, providerMessage) => {
   const { contract, escrow, payment } = snapshot;
   const paymentDetails = paymentResponse(payment);
   delete paymentDetails.checkoutUrl;
-  const otherActiveAttempt = escrow.payments.some((item) => (
-    item.id !== payment.id && ['PENDING', 'PROCESSING', 'SUCCESSFUL'].includes(item.status)
+  const safelyResolvedAbandonment = isSafelyResolvedAbandonedPayment(payment);
+  const otherAttemptRequiresReview = escrow.payments.some((item) => (
+    item.id !== payment.id && item.metadata?.manualReviewRequired === true
   ));
+  const otherSuccessfulAttempt = escrow.payments.some((item) => (
+    item.id !== payment.id && item.status === 'SUCCESSFUL'
+  ));
+  const otherUnresolvedAttempt = escrow.payments.some((item) => (
+    item.id !== payment.id
+    && (
+      ['PENDING', 'PROCESSING'].includes(item.status)
+      || (item.metadata?.cancellationProviderReconciliationPending === true
+        && !isSafelyResolvedAbandonedPayment(item))
+      || (item.metadata?.localResolution === 'CHECKOUT_ABANDONED'
+        && !isSafelyResolvedAbandonedPayment(item))
+    )
+  ));
+  const otherAttemptBlocksRetry = otherAttemptRequiresReview || otherSuccessfulAttempt || otherUnresolvedAttempt;
   const fundingAvailable = contractFundingIsAvailable(snapshot);
-  const cancellationProviderReconciliationPending = payment.metadata?.cancellationProviderReconciliationPending === true;
+  const unresolvedAbandonedPayment = payment.metadata?.localResolution === 'CHECKOUT_ABANDONED'
+    && !safelyResolvedAbandonment;
+  const cancellationProviderReconciliationPending = payment.metadata?.cancellationProviderReconciliationPending === true
+    && !safelyResolvedAbandonment;
   const canRetry = fundingAvailable
-    && !otherActiveAttempt
+    && !otherAttemptBlocksRetry
     && ['FAILED', 'CANCELLED'].includes(payment.status)
     && payment.metadata?.manualReviewRequired !== true
     && (payment.metadata?.localResolution !== 'CHECKOUT_ABANDONED'
@@ -1406,12 +1460,20 @@ const employerPaymentStatusResponse = (snapshot, providerMessage) => {
         : payment.metadata?.manualReviewReason === 'PROVIDER_SUCCESS_DETAILS_MISMATCH'
           ? 'Flutterwave confirmed a successful transaction, but its details do not match the saved funding request. Escrow was not funded. Do not pay again; an administrator must review this payment.'
           : 'The provider confirmed your payment, but the contract escrow was not funded. This payment requires manual review; do not make another payment.'
+      : otherAttemptRequiresReview
+        ? 'A previous payment requires administrator review. Do not start another payment until that review is complete.'
+      : otherSuccessfulAttempt || escrow.status === 'FUNDED'
+        ? 'A successful payment already exists for this contract. Do not make another payment.'
+      : otherUnresolvedAttempt
+        ? 'A previous payment attempt is still active or awaiting provider reconciliation. Do not start another payment yet.'
       : cancellationProviderReconciliationPending
       ? 'Cancellation was requested, but the provider has not confirmed the final transaction state. Check again before trying another payment.'
       : payment.status === 'FAILED'
-        && payment.metadata?.localResolution === 'CHECKOUT_ABANDONED'
-        && payment.metadata?.providerLookupResult === 'EMPTY'
+        && isSafelyResolvedAbandonedPayment(payment)
         ? 'The checkout expired and Flutterwave returned a valid empty result after the 30-minute grace period. This attempt is resolved as failed; you can safely start a new payment.'
+      : payment.status === 'CANCELLED'
+        && isSafelyResolvedAbandonedPayment(payment)
+        ? 'The checkout expired and Flutterwave returned a valid empty result after the 30-minute grace period. This attempt is resolved; you can safely start a new payment.'
       : payment.metadata?.localResolution === 'CHECKOUT_ABANDONED'
         ? 'The checkout expired and no provider transaction was found. The payment outcome is still unconfirmed; do not retry. Reconciliation will continue, or an administrator can investigate.'
       : payment.metadata?.checkoutSessionExpiredAt
@@ -1422,7 +1484,9 @@ const employerPaymentStatusResponse = (snapshot, providerMessage) => {
         : payment.status === 'PROCESSING'
           ? 'The provider has not confirmed the transaction yet. Your payment remains processing.'
           : payment.status === 'SUCCESSFUL'
-            ? 'The provider confirmed this payment and the contract escrow is funded.'
+            ? escrow.status === 'FUNDED'
+              ? 'The provider confirmed this payment and the contract escrow is funded.'
+              : 'This payment is recorded as successful, but escrow funding is not confirmed. Do not pay again; contact support.'
             : payment.status === 'FAILED'
               && ['cancelled', 'canceled'].includes(String(payment.metadata?.providerStatus ?? '').toLowerCase())
               ? 'The provider confirmed that this payment attempt was cancelled. You can start a new attempt if the contract is still eligible.'
@@ -1444,8 +1508,10 @@ const employerPaymentStatusResponse = (snapshot, providerMessage) => {
     },
     retryEligible: canRetry,
     cancelEligible: canCancel,
-    providerConfirmationPending: cancellationProviderReconciliationPending
-      || ['PENDING', 'PROCESSING'].includes(payment.status),
+    providerConfirmationPending: !isSafelyResolvedAbandonedPayment(payment)
+      && (cancellationProviderReconciliationPending
+        || unresolvedAbandonedPayment
+        || ['PENDING', 'PROCESSING'].includes(payment.status)),
     message,
   };
 };
@@ -1514,6 +1580,14 @@ const recordAdditionalFlutterwaveSuccesses = async (paymentId, primaryTransactio
 
 const recordContractPaymentReconciliationAttempt = async (payment) => {
   return prisma.$transaction(async (transaction) => {
+    if (typeof payment.metadata?.contractId === 'string') {
+      await transaction.$queryRaw`
+        SELECT "id"
+        FROM "Contract"
+        WHERE "id" = ${payment.metadata.contractId}
+        FOR UPDATE
+      `;
+    }
     await transaction.$queryRaw`
       SELECT "id"
       FROM "Payment"
@@ -1779,6 +1853,7 @@ const reconcileFlutterwavePaymentByReference = async ({
       localResolutionReason: 'checkout_expired_no_provider_transaction',
       providerLookupResult: 'EMPTY',
       abandonmentGraceElapsedAt: new Date(graceElapsedAt).toISOString(),
+      cancellationProviderReconciliationPending: false,
       checkoutSessionExpiredAt: payment.metadata?.checkoutSessionExpiredAt
         ?? new Date(checkoutExpiresAt).toISOString(),
       reconciliationNextRetryAt: null,
@@ -1895,6 +1970,7 @@ export const getEmployerContractPaymentStatus = async ({
   const shouldLookupByReference = isFlutterwaveCheckoutExpired(snapshot.payment, new Date())
     || (snapshot.payment.provider === 'FLUTTERWAVE'
       && snapshot.payment.metadata?.localResolution === 'CHECKOUT_ABANDONED'
+      && !isSafelyResolvedAbandonedPayment(snapshot.payment)
       && !providerTransactionId)
     || (snapshot.payment.status === 'PROCESSING'
       && snapshot.payment.metadata?.cancellationProviderReconciliationPending === true
