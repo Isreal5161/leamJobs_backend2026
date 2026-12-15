@@ -1699,7 +1699,7 @@ test('checkout expiry alone does not make a contract payment retryable during th
   expect(mockPrisma.payment.update).not.toHaveBeenCalled();
 });
 
-test('cancellation grace starts at cancellation even before checkout expiry', async () => {
+test('cancellation grace does not allow retry while the hosted checkout remains active', async () => {
   const cancellationRequestedAt = new Date(Date.now() - 6 * 60 * 1000);
   storedPayment = payment({
     status: 'PROCESSING',
@@ -1726,11 +1726,47 @@ test('cancellation grace starts at cancellation even before checkout expiry', as
 
   const result = await getEmployerContractPaymentStatus({ contractId, employerId, providerReference });
 
-  expect(result.payment.status).toBe('FAILED');
-  expect(result.retryEligible).toBe(true);
+  expect(result.payment.status).toBe('PROCESSING');
+  expect(result.retryEligible).toBe(false);
   expect(result.payment.checkoutSessionExpiredAt).toBeNull();
   expect(storedPayment.metadata.cancellationRequestedAt).toBe(cancellationRequestedAt.toISOString());
-  expect(storedPayment.metadata.cancellationProviderReconciliationPending).toBe(false);
+  expect(storedPayment.metadata.cancellationProviderReconciliationPending).toBe(true);
+  expect(mockPrisma.escrow.update).not.toHaveBeenCalled();
+});
+
+test('cancelled contract checkout safely resolves an empty lookup after expiry and grace', async () => {
+  const now = Date.now();
+  const cancellationRequestedAt = new Date(now - 6 * 60 * 1000);
+  storedPayment = payment({
+    status: 'PROCESSING',
+    createdAt: new Date(now - 20 * 60 * 1000),
+    metadata: {
+      contractId,
+      checkoutUrl: 'https://checkout.test',
+      checkoutExpiresAt: new Date(now - 5 * 60 * 1000).toISOString(),
+      cancellationRequestedAt: cancellationRequestedAt.toISOString(),
+      cancellationProviderReconciliationPending: true,
+    },
+  });
+  mockPrisma.contract.findFirst.mockImplementation(async () => paymentStatusContract({ paymentRecord: storedPayment }));
+  mockPrisma.payment.findUnique.mockImplementation(async () => storedPayment);
+  mockPrisma.payment.updateMany.mockImplementation(async ({ data }) => {
+    storedPayment = { ...storedPayment, ...data, status: data.status ?? storedPayment.status };
+    return { count: 1 };
+  });
+  mockPrisma.payment.update.mockImplementation(async ({ data }) => {
+    storedPayment = { ...storedPayment, ...data };
+    return storedPayment;
+  });
+  getFlutterwaveTransactionByReference.mockResolvedValueOnce({ transactions: [], totalPages: 0 });
+
+  const result = await getEmployerContractPaymentStatus({ contractId, employerId, providerReference });
+
+  expect(result.payment.status).toBe('FAILED');
+  expect(result.retryEligible).toBe(true);
+  expect(result.payment.checkoutSessionExpiredAt).toEqual(expect.any(String));
+  expect(storedPayment.metadata.abandonmentGraceElapsedAt)
+    .toBe(new Date(cancellationRequestedAt.getTime() + 5 * 60 * 1000).toISOString());
   expect(mockPrisma.escrow.update).not.toHaveBeenCalled();
 });
 
@@ -1780,9 +1816,10 @@ test('scheduled reconciliation resolves an expired checkout after an authoritati
           localResolution: 'CHECKOUT_ABANDONED',
           providerLookupResult: 'EMPTY',
           reconciliationSearchCompleteAt: now.toISOString(),
-          abandonmentGraceElapsedAt: new Date(
+          abandonmentGraceElapsedAt: new Date(Math.max(
+            Date.parse(expiredPayment.metadata.checkoutExpiresAt),
             Date.parse(expiredPayment.metadata.cancellationRequestedAt) + 5 * 60 * 1000,
-          ).toISOString(),
+          )).toISOString(),
           cancellationProviderReconciliationPending: false,
         },
       },

@@ -1245,7 +1245,7 @@ test('an empty provider lookup during the 5-minute grace period leaves a subscri
   }));
 });
 
-test('subscription cancellation grace starts at cancellation even before checkout expiry', async () => {
+test('subscription cancellation grace does not allow retry while the hosted checkout remains active', async () => {
   const pending = pendingPayment({
     status: 'PROCESSING',
     createdAt: new Date(Date.now() - 10 * 60 * 1000),
@@ -1273,10 +1273,103 @@ test('subscription cancellation grace starts at cancellation even before checkou
     forceReferenceLookup: true,
   });
 
+  expect(result.payment.status).toBe('PROCESSING');
+  expect(result.pending).toBe(true);
+  expect(currentPayment.metadata.cancellationProviderReconciliationPending).toBe(true);
+  expect(currentPayment.metadata.checkoutSessionExpiredAt).toBeUndefined();
+  expect(mockPrisma.subscription.updateMany).not.toHaveBeenCalledWith(expect.objectContaining({
+    data: { status: 'FAILED' },
+  }));
+});
+
+test('empty lookup started before the deadline cannot resolve when it completes after the deadline', async () => {
+  const lookupStartedAt = Date.now();
+  const deadline = lookupStartedAt + 1_000;
+  jest.useFakeTimers();
+  jest.setSystemTime(lookupStartedAt);
+
+  try {
+    const pending = pendingPayment({
+      status: 'PROCESSING',
+      createdAt: new Date(lookupStartedAt - 25 * 60 * 1000),
+      metadata: {
+        ...pendingPayment().metadata,
+        checkoutUrl: 'https://checkout.test',
+        checkoutExpiresAt: new Date(lookupStartedAt - 10 * 60 * 1000).toISOString(),
+        cancellationRequestedAt: new Date(lookupStartedAt - 5 * 60 * 1000 + 1_000).toISOString(),
+        cancellationProviderReconciliationPending: true,
+        reconciliationNextRetryAt: null,
+      },
+    });
+    let currentPayment = pending;
+    mockPrisma.payment.findFirst.mockResolvedValue(pending);
+    mockPrisma.payment.findUnique.mockImplementation(async () => currentPayment);
+    mockPrisma.payment.updateMany.mockImplementation(async ({ data }) => {
+      currentPayment = { ...currentPayment, ...data, status: data.status ?? currentPayment.status };
+      return { count: 1 };
+    });
+    getFlutterwaveTransactionByReference.mockImplementationOnce(async () => {
+      jest.setSystemTime(deadline + 1);
+      return { transactions: [], totalPages: 0 };
+    });
+
+    const result = await verifySubscriptionPayment({
+      userId: seekerId,
+      providerReference: paymentProviderRef,
+      forceReferenceLookup: true,
+    });
+
+    expect(result.payment.status).toBe('PROCESSING');
+    expect(result.pending).toBe(true);
+    expect(currentPayment.metadata.reconciliationLastLookupStartedAt)
+      .toBe(new Date(lookupStartedAt).toISOString());
+    expect(Date.parse(currentPayment.metadata.reconciliationNextRetryAt)).toBeGreaterThan(deadline + 1);
+    expect(mockPrisma.subscription.updateMany).not.toHaveBeenCalledWith(expect.objectContaining({
+      data: { status: 'FAILED' },
+    }));
+  } finally {
+    jest.useRealTimers();
+  }
+});
+
+test('cancelled subscription checkout safely resolves an empty lookup after expiry and grace', async () => {
+  const now = Date.now();
+  const cancellationRequestedAt = new Date(now - 6 * 60 * 1000);
+  const pending = pendingPayment({
+    status: 'PROCESSING',
+    createdAt: new Date(now - 20 * 60 * 1000),
+    metadata: {
+      ...pendingPayment().metadata,
+      checkoutUrl: 'https://checkout.test',
+      checkoutExpiresAt: new Date(now - 5 * 60 * 1000).toISOString(),
+      cancellationRequestedAt: cancellationRequestedAt.toISOString(),
+      cancellationProviderReconciliationPending: true,
+    },
+  });
+  let currentPayment = pending;
+  mockPrisma.payment.findFirst.mockResolvedValue(pending);
+  mockPrisma.payment.findUnique.mockImplementation(async () => currentPayment);
+  mockPrisma.payment.updateMany.mockImplementation(async ({ data }) => {
+    currentPayment = { ...currentPayment, ...data, status: data.status ?? currentPayment.status };
+    return { count: 1 };
+  });
+  mockPrisma.subscription.updateMany.mockResolvedValue({ count: 1 });
+  getFlutterwaveTransactionByReference.mockResolvedValueOnce({ transactions: [], totalPages: 0 });
+
+  const result = await verifySubscriptionPayment({
+    userId: seekerId,
+    providerReference: paymentProviderRef,
+    forceReferenceLookup: true,
+  });
+
   expect(result.payment.status).toBe('FAILED');
   expect(result.failed).toBe(true);
   expect(currentPayment.metadata.cancellationProviderReconciliationPending).toBe(false);
-  expect(currentPayment.metadata.checkoutSessionExpiredAt).toBeUndefined();
+  expect(currentPayment.metadata.checkoutSessionExpiredAt).toEqual(expect.any(String));
+  expect(currentPayment.metadata.abandonmentGraceElapsedAt)
+    .toBe(new Date(cancellationRequestedAt.getTime() + 5 * 60 * 1000).toISOString());
+  expect(Date.parse(currentPayment.metadata.reconciliationLastLookupStartedAt))
+    .toBeGreaterThanOrEqual(Date.parse(currentPayment.metadata.abandonmentGraceElapsedAt));
   expect(mockPrisma.subscription.updateMany).toHaveBeenCalledWith(expect.objectContaining({
     data: { status: 'FAILED' },
   }));

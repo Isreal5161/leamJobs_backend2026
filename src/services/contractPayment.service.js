@@ -1544,8 +1544,9 @@ const checkoutAbandonmentGraceDeadline = (payment) => {
       ? payment.createdAt.getTime() + FLUTTERWAVE_CHECKOUT_SESSION_MS
       : Number.POSITIVE_INFINITY;
   const cancellationAt = Date.parse(payment.metadata?.cancellationRequestedAt);
-  const abandonedAt = Number.isFinite(cancellationAt) ? cancellationAt : expiresAt;
-  return abandonedAt + PAYMENT_RECONCILIATION_GRACE_MS;
+  return Number.isFinite(cancellationAt)
+    ? Math.max(expiresAt, cancellationAt + PAYMENT_RECONCILIATION_GRACE_MS)
+    : expiresAt + PAYMENT_RECONCILIATION_GRACE_MS;
 };
 
 const isFlutterwaveCheckoutExpired = (payment, now) => (
