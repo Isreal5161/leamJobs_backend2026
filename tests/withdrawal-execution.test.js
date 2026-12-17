@@ -11,9 +11,16 @@ process.env.LEAMJOBS_FREELANCE_USD_WITHDRAWALS_ENABLED = 'false';
 
 const mockPrisma = {
   $transaction: jest.fn(),
+  $queryRaw: jest.fn(),
   withdrawal: { findUnique: jest.fn(), findMany: jest.fn() },
   financialAuditLog: { create: jest.fn().mockResolvedValue({}) },
   payoutAttempt: { update: jest.fn().mockResolvedValue({}), findFirst: jest.fn(), updateMany: jest.fn() },
+  providerWebhookEvent: {
+    upsert: jest.fn(),
+    findUnique: jest.fn(),
+    findMany: jest.fn(),
+    updateMany: jest.fn(),
+  },
 };
 const paystack = {
   isPaystackConfigured: jest.fn(() => true),
@@ -28,6 +35,7 @@ const flutterwave = {
   createFlutterwaveTransfer: jest.fn(),
   getFlutterwaveTransferById: jest.fn(),
   normalizeFlutterwaveTransferStatus: jest.fn((status) => ['SUCCESSFUL', 'FAILED', 'REVERSED'].includes(status) ? status : 'PROCESSING'),
+  sanitizeFlutterwaveProviderMessage: jest.fn((message) => typeof message === 'string' ? message : null),
 };
 const decryptPayoutIdentifier = jest.fn((value) => value === 'encrypted-us-meta'
   ? JSON.stringify({
@@ -69,6 +77,7 @@ const {
 const { env } = await import('../src/config/env.js');
 
 const withdrawalId = 'withdrawal-1';
+let activeReconciliationEvent;
 const baseWithdrawal = {
   id: withdrawalId,
   walletId: 'wallet-1',
@@ -232,6 +241,7 @@ const setupFlutterwaveOutcome = ({
         currency: 'USD',
         status: withdrawalStatus,
         provider: 'FLUTTERWAVE',
+        currency: 'USD',
         providerReference: 'lj_wd_withdrawal-1',
         payout: { id: 'payout-1', amount: new Prisma.Decimal(payoutAmount) },
       }),
@@ -249,8 +259,12 @@ const setupFlutterwaveOutcome = ({
     id: withdrawalId,
     status: withdrawalStatus,
     provider: 'FLUTTERWAVE',
+    currency: 'USD',
     providerReference: 'lj_wd_withdrawal-1',
-    payout: { attempts: [{ providerReference: attemptReference }] },
+    payout: {
+      amount: new Prisma.Decimal(payoutAmount),
+      attempts: [{ id: 'attempt-1', providerReference: attemptReference }],
+    },
   });
   flutterwave.getFlutterwaveTransferById.mockResolvedValue(transfer);
   mockPrisma.$transaction.mockImplementation(async (callback) => callback(tx));
@@ -259,6 +273,47 @@ const setupFlutterwaveOutcome = ({
 
 beforeEach(() => {
   jest.clearAllMocks();
+  activeReconciliationEvent = null;
+  mockPrisma.$queryRaw.mockResolvedValue([]);
+  mockPrisma.providerWebhookEvent.findMany.mockResolvedValue([]);
+  mockPrisma.providerWebhookEvent.upsert.mockImplementation(async ({ create, update }) => {
+    if (!activeReconciliationEvent) {
+      activeReconciliationEvent = {
+        id: 'reconciliation-event-1',
+        attempts: 0,
+        processedAt: null,
+        processingStartedAt: null,
+        claimToken: null,
+        lastError: null,
+        ...create,
+      };
+    } else {
+      activeReconciliationEvent = { ...activeReconciliationEvent, ...update };
+    }
+    return activeReconciliationEvent;
+  });
+  mockPrisma.providerWebhookEvent.findUnique.mockImplementation(async () => activeReconciliationEvent);
+  mockPrisma.providerWebhookEvent.updateMany.mockImplementation(async ({ where, data }) => {
+    if (!activeReconciliationEvent) return { count: 0 };
+    if (where.claimToken && activeReconciliationEvent.claimToken !== where.claimToken) return { count: 0 };
+    if (where.processedAt === null && activeReconciliationEvent.processedAt) return { count: 0 };
+    if (where.processedAt?.not === null && !activeReconciliationEvent.processedAt) return { count: 0 };
+    if (data.attempts?.increment) {
+      const now = data.processingStartedAt;
+      const leaseCutoff = new Date(now.getTime() - 2 * 60 * 1000);
+      const leaseActive = activeReconciliationEvent.processingStartedAt
+        && activeReconciliationEvent.processingStartedAt > leaseCutoff;
+      const retryNotDue = activeReconciliationEvent.nextAttemptAt
+        && activeReconciliationEvent.nextAttemptAt > now;
+      if (activeReconciliationEvent.processedAt || leaseActive || retryNotDue) return { count: 0 };
+    }
+    activeReconciliationEvent = {
+      ...activeReconciliationEvent,
+      ...data,
+      ...(data.attempts?.increment ? { attempts: activeReconciliationEvent.attempts + data.attempts.increment } : {}),
+    };
+    return { count: 1 };
+  });
   env.LEAMJOBS_FREELANCE_PAYMENTS_ENABLED = true;
   env.LEAMJOBS_FREELANCE_WITHDRAWALS_ENABLED = true;
   env.LEAMJOBS_FREELANCE_USD_WITHDRAWALS_ENABLED = false;
@@ -1028,6 +1083,70 @@ test('a matching Flutterwave transfer ID follows the existing success outcome pa
   expect(tx.financialLedgerEntry.create).toHaveBeenCalledWith(expect.objectContaining({
     data: expect.objectContaining({ entryType: 'WITHDRAWAL_SUCCESSFUL', idempotencyKey: `${withdrawalId}:successful` }),
   }));
+  const completedAt = tx.withdrawal.update.mock.calls[0][0].data.completedAt;
+  expect(tx.payout.update).toHaveBeenCalledWith(expect.objectContaining({
+    data: expect.objectContaining({ status: 'SUCCESSFUL', processedAt: completedAt }),
+  }));
+  expect(tx.payoutAttempt.update).toHaveBeenCalledWith(expect.objectContaining({
+    data: expect.objectContaining({ status: 'SUCCESSFUL', processedAt: completedAt }),
+  }));
+  expect(tx.withdrawal.update).toHaveBeenCalledWith(expect.objectContaining({
+    data: expect.objectContaining({ status: 'SUCCESSFUL', completedAt }),
+  }));
+});
+
+test('confirmed Flutterwave failure releases its reservation and ledger entry once', async () => {
+  const tx = setupFlutterwaveOutcome({
+    attemptReference: '12345',
+    transfer: {
+      id: 12345,
+      reference: 'lj_wd_withdrawal-1',
+      status: 'FAILED',
+      amount: 1000,
+      currency: 'USD',
+      failure_reason: 'Beneficiary bank rejected transfer',
+    },
+  });
+
+  await expect(reconcileWithdrawal(withdrawalId)).resolves.toEqual({ status: 'FAILED' });
+  const failedAt = tx.withdrawal.update.mock.calls[0][0].data.failedAt;
+  expect(tx.payout.update).toHaveBeenCalledWith(expect.objectContaining({
+    data: expect.objectContaining({ status: 'FAILED', failedAt }),
+  }));
+  expect(tx.payoutAttempt.update).toHaveBeenCalledWith(expect.objectContaining({
+    data: expect.objectContaining({ status: 'FAILED', processedAt: failedAt }),
+  }));
+  expect(tx.wallet.update).toHaveBeenCalledTimes(1);
+  expect(tx.financialLedgerEntry.create).toHaveBeenCalledTimes(1);
+  expect(tx.financialLedgerEntry.create).toHaveBeenCalledWith(expect.objectContaining({
+    data: expect.objectContaining({
+      entryType: 'WITHDRAWAL_FAILED_REVERSAL',
+      idempotencyKey: `${withdrawalId}:failed-reversal`,
+    }),
+  }));
+  expect(flutterwave.createFlutterwaveTransfer).not.toHaveBeenCalled();
+});
+
+test('pending Flutterwave verification retains the reservation and schedules a retry', async () => {
+  const tx = setupFlutterwaveOutcome({
+    attemptReference: '12345',
+    transfer: {
+      id: 12345,
+      reference: 'lj_wd_withdrawal-1',
+      status: 'PENDING',
+      amount: 1000,
+      currency: 'USD',
+    },
+  });
+
+  const result = await reconcileWithdrawal(withdrawalId);
+
+  expect(result).toMatchObject({ status: 'PROCESSING', unresolved: true });
+  expect(result.nextAttemptAt).toBeInstanceOf(Date);
+  expect(activeReconciliationEvent.nextAttemptAt).toEqual(result.nextAttemptAt);
+  expect(tx.wallet.update).not.toHaveBeenCalled();
+  expect(tx.financialLedgerEntry.create).not.toHaveBeenCalled();
+  expect(flutterwave.createFlutterwaveTransfer).not.toHaveBeenCalled();
 });
 
 test('a reconciliation audit write failure does not alter a confirmed provider outcome', async () => {
@@ -1118,64 +1237,24 @@ test('retrying a submitted processing withdrawal does not initiate a second tran
   expect(tx.wallet.update).not.toHaveBeenCalled();
 });
 
-test('already-finalized reconciliation performs no financial mutation', async () => {
-  const tx = setupTransaction();
-  mockPrisma.withdrawal.findUnique.mockResolvedValue({ id: withdrawalId, status: 'SUCCESSFUL', provider: 'PAYSTACK', providerReference: 'lj_wd_withdrawal-1', payout: { attempts: [{ providerReference: 'TRF_test' }] } });
-  paystack.getPaystackTransferByCode.mockResolvedValue({ transfer_code: 'TRF_test', status: 'success', amount: 8000000, currency: 'NGN' });
-  tx.withdrawal.findUnique.mockReset().mockResolvedValue({ id: withdrawalId, walletId: 'wallet-1', amount: new Prisma.Decimal('80000.00'), currency: 'NGN', status: 'SUCCESSFUL', providerReference: 'lj_wd_withdrawal-1', payout: { id: 'payout-1' } });
-  const result = await reconcileWithdrawal(withdrawalId);
-  expect(result).toEqual({ alreadyFinalized: true, status: 'SUCCESSFUL' });
-  expect(tx.wallet.update).not.toHaveBeenCalled();
-  expect(tx.financialLedgerEntry.create).not.toHaveBeenCalled();
-});
+test.each(['SUCCESSFUL', 'FAILED', 'CANCELLED'])(
+  'finalized %s withdrawal skips provider lookup and financial mutations',
+  async (status) => {
+    const tx = setupFlutterwaveOutcome({ withdrawalStatus: status, attemptReference: '12345' });
+    await expect(reconcileWithdrawal(withdrawalId)).resolves.toEqual({
+      alreadyFinalized: true,
+      status,
+    });
 
-test('a Paystack reversal after success restores available balance once', async () => {
-  const tx = setupTransaction({ finalStatus: 'FAILED' });
-  mockPrisma.withdrawal.findUnique.mockResolvedValue({
-    id: withdrawalId,
-    status: 'SUCCESSFUL',
-    provider: 'PAYSTACK',
-    providerReference: 'lj_wd_withdrawal-1',
-    payout: { attempts: [{ providerReference: 'TRF_test' }] },
-  });
-  paystack.getPaystackTransferByCode.mockResolvedValue({ transfer_code: 'TRF_test', reference: 'lj_wd_withdrawal-1', status: 'reversed', amount: 7600000, currency: 'NGN' });
-  tx.withdrawal.findUnique.mockReset().mockResolvedValue({
-    id: withdrawalId,
-    walletId: 'wallet-1',
-    amount: new Prisma.Decimal('80000.00'),
-    withdrawalFeeAmount: new Prisma.Decimal('4000.00'),
-    currency: 'NGN',
-    status: 'SUCCESSFUL',
-    provider: 'PAYSTACK',
-    providerReference: 'lj_wd_withdrawal-1',
-    payout: { id: 'payout-1', amount: new Prisma.Decimal('76000.00') },
-  });
-  tx.$queryRaw.mockReset().mockResolvedValueOnce([]).mockResolvedValueOnce([{ id: 'wallet-1', pendingWithdrawalBalance: new Prisma.Decimal('0.00'), availableBalance: new Prisma.Decimal('20000.00') }]);
-  const result = await reconcileWithdrawal(withdrawalId);
-  expect(result.status).toBe('FAILED');
-  expect(tx.wallet.update).toHaveBeenCalledWith({
-    where: { id: 'wallet-1' },
-    data: { availableBalance: { increment: new Prisma.Decimal('80000.00') }, version: { increment: 1 } },
-  });
-  expect(tx.financialLedgerEntry.create).toHaveBeenCalledWith(expect.objectContaining({ data: expect.objectContaining({ entryType: 'WITHDRAWAL_FAILED_REVERSAL', idempotencyKey: `${withdrawalId}:failed-reversal` }) }));
-  expect(tx.financialLedgerEntry.create).toHaveBeenCalledWith(expect.objectContaining({
-    data: expect.objectContaining({ description: 'PAYSTACK withdrawal reversed after payout success' }),
-  }));
-  expect(tx.financialLedgerEntry.create).toHaveBeenCalledWith(expect.objectContaining({
-    data: expect.objectContaining({ entryType: 'WITHDRAWAL_FEE_REVERSAL', amount: new Prisma.Decimal('4000.00'), idempotencyKey: `${withdrawalId}:fee-reversal` }),
-  }));
-
-  mockPrisma.withdrawal.findUnique.mockResolvedValue({
-    id: withdrawalId,
-    status: 'FAILED',
-    provider: 'PAYSTACK',
-    providerReference: 'lj_wd_withdrawal-1',
-  });
-  await expect(reconcileWithdrawal(withdrawalId)).resolves.toEqual({ alreadyFinalized: true, status: 'FAILED' });
-  expect(paystack.getPaystackTransferByCode).toHaveBeenCalledTimes(1);
-  expect(tx.wallet.update).toHaveBeenCalledTimes(1);
-  expect(tx.financialLedgerEntry.create).toHaveBeenCalledTimes(2);
-});
+    expect(flutterwave.getFlutterwaveTransferById).not.toHaveBeenCalled();
+    expect(paystack.getPaystackTransferByCode).not.toHaveBeenCalled();
+    expect(tx.wallet.update).not.toHaveBeenCalled();
+    expect(tx.withdrawal.update).not.toHaveBeenCalled();
+    expect(tx.payout.update).not.toHaveBeenCalled();
+    expect(tx.payoutAttempt.update).not.toHaveBeenCalled();
+    expect(tx.financialLedgerEntry.create).not.toHaveBeenCalled();
+  },
+);
 
 test('Flutterwave reversal while processing returns available funds and releases the reservation once', async () => {
   const tx = setupFlutterwaveOutcome({
@@ -1270,8 +1349,306 @@ test('concurrent reconciliation applies a processing reversal only once', async 
     reconcileWithdrawal(withdrawalId),
   ]);
 
-  expect(results.map((result) => result.status).sort()).toEqual(['FAILED', 'FAILED']);
-  expect(results.filter((result) => result.alreadyFinalized)).toHaveLength(1);
+  expect(results.map((result) => result.status).sort()).toEqual(['FAILED', 'PROCESSING']);
+  expect(results.filter((result) => result.alreadyFinalized)).toHaveLength(0);
+  expect(tx.wallet.update).toHaveBeenCalledTimes(1);
+  expect(tx.financialLedgerEntry.create).toHaveBeenCalledTimes(1);
+});
+
+test('concurrent webhook and scheduled reconciliation callers share one provider verification claim', async () => {
+  const tx = setupFlutterwaveOutcome({
+    transfer: {
+      id: 12345,
+      reference: 'lj_wd_withdrawal-1',
+      status: 'SUCCESSFUL',
+      amount: 1000,
+      currency: 'USD',
+    },
+    attemptReference: '12345',
+  });
+
+  const results = await Promise.all([
+    reconcileWithdrawal(withdrawalId),
+    reconcileWithdrawal(withdrawalId),
+  ]);
+
+  expect(results.map(({ status }) => status).sort()).toEqual(['PROCESSING', 'SUCCESSFUL']);
+  expect(flutterwave.getFlutterwaveTransferById).toHaveBeenCalledTimes(1);
+  expect(flutterwave.createFlutterwaveTransfer).not.toHaveBeenCalled();
+  expect(tx.wallet.update).toHaveBeenCalledTimes(1);
+  expect(tx.financialLedgerEntry.create).toHaveBeenCalledTimes(1);
+});
+
+test('a finalized outcome repairs a reconciliation event after event completion failed', async () => {
+  const tx = setupFlutterwaveOutcome({
+    transfer: {
+      id: 12345,
+      reference: 'lj_wd_withdrawal-1',
+      status: 'SUCCESSFUL',
+      amount: 1000,
+      currency: 'USD',
+    },
+    attemptReference: '12345',
+  });
+  const updateEvent = mockPrisma.providerWebhookEvent.updateMany.getMockImplementation();
+  mockPrisma.providerWebhookEvent.updateMany.mockImplementation(async (args) => {
+    if (args.data.processedAt && args.where.claimToken) return { count: 0 };
+    return updateEvent(args);
+  });
+  const errorLog = jest.spyOn(console, 'error').mockImplementation(() => {});
+
+  try {
+    await expect(reconcileWithdrawal(withdrawalId)).resolves.toMatchObject({
+      status: 'SUCCESSFUL',
+      reconciliationEventPending: true,
+    });
+  } finally {
+    errorLog.mockRestore();
+  }
+
+  expect(activeReconciliationEvent.processedAt).toBeNull();
+  const financialMutationCounts = {
+    wallet: tx.wallet.update.mock.calls.length,
+    ledger: tx.financialLedgerEntry.create.mock.calls.length,
+    withdrawal: tx.withdrawal.update.mock.calls.length,
+    payout: tx.payout.update.mock.calls.length,
+    attempt: tx.payoutAttempt.update.mock.calls.length,
+  };
+  mockPrisma.$queryRaw
+    .mockResolvedValueOnce([{
+      provider: 'FLUTTERWAVE',
+      providerEventId: 'withdrawal-reconciliation:withdrawal-1',
+      withdrawalId,
+      paymentReference: 'lj_wd_withdrawal-1',
+      withdrawalProviderReference: 'lj_wd_withdrawal-1',
+      transactionId: '12345',
+      attemptTransferId: '12345',
+    }])
+    .mockResolvedValueOnce([]);
+  mockPrisma.withdrawal.findMany.mockResolvedValue([]);
+  tx.$queryRaw.mockReset().mockResolvedValue([{
+    provider: 'FLUTTERWAVE',
+    providerEventId: 'withdrawal-reconciliation:withdrawal-1',
+  }]);
+
+  await expect(reconcilePendingWithdrawals()).resolves.toEqual([]);
+
+  expect(activeReconciliationEvent.processedAt).toBeInstanceOf(Date);
+  expect(flutterwave.getFlutterwaveTransferById).toHaveBeenCalledTimes(1);
+  expect(tx.wallet.update).toHaveBeenCalledTimes(financialMutationCounts.wallet);
+  expect(tx.financialLedgerEntry.create).toHaveBeenCalledTimes(financialMutationCounts.ledger);
+  expect(tx.withdrawal.update).toHaveBeenCalledTimes(financialMutationCounts.withdrawal);
+  expect(tx.payout.update).toHaveBeenCalledTimes(financialMutationCounts.payout);
+  expect(tx.payoutAttempt.update).toHaveBeenCalledTimes(financialMutationCounts.attempt);
+});
+
+test.each([
+  ['mismatched event ID', {
+    providerEventId: 'withdrawal-reconciliation:withdrawal-other',
+  }],
+  ['incorrect payment reference', {
+    paymentReference: 'lj_wd_other-withdrawal',
+    withdrawalProviderReference: 'lj_wd_withdrawal-1',
+  }],
+  ['missing event transfer association', {
+    transactionId: null,
+  }],
+  ['conflicting transfer association', {
+    transactionId: '98765',
+    attemptTransferId: '12345',
+  }],
+])('finalized recovery rejects %s without completing the event', async (_label, override) => {
+  const tx = setupFlutterwaveOutcome({
+    transfer: {
+      id: 12345,
+      reference: 'lj_wd_withdrawal-1',
+      status: 'SUCCESSFUL',
+      amount: 1000,
+      currency: 'USD',
+    },
+    attemptReference: '12345',
+  });
+  tx.$queryRaw.mockReset().mockResolvedValue([]);
+  mockPrisma.$queryRaw
+    .mockResolvedValueOnce([{
+      provider: 'FLUTTERWAVE',
+      providerEventId: 'withdrawal-reconciliation:withdrawal-1',
+      withdrawalId: withdrawalId,
+      paymentReference: 'lj_wd_withdrawal-1',
+      withdrawalProviderReference: 'lj_wd_withdrawal-1',
+      transactionId: '12345',
+      attemptTransferId: '12345',
+      ...override,
+    }])
+    .mockResolvedValueOnce([]);
+  mockPrisma.withdrawal.findMany.mockResolvedValue([]);
+
+  await expect(reconcilePendingWithdrawals()).resolves.toEqual([]);
+
+  expect(activeReconciliationEvent?.processedAt).not.toBeInstanceOf(Date);
+  expect(tx.wallet.update).not.toHaveBeenCalled();
+  expect(tx.payout.update).not.toHaveBeenCalled();
+  expect(tx.withdrawal.update).not.toHaveBeenCalled();
+  expect(tx.financialLedgerEntry.create).not.toHaveBeenCalled();
+});
+
+test('finalized recovery leaves an event incomplete while its lease is active', async () => {
+  setupFlutterwaveOutcome({
+    transfer: null,
+    attemptReference: '12345',
+  });
+  mockPrisma.$queryRaw
+    .mockResolvedValueOnce([{
+      provider: 'FLUTTERWAVE',
+      providerEventId: 'withdrawal-reconciliation:withdrawal-1',
+      withdrawalId,
+      paymentReference: 'lj_wd_withdrawal-1',
+      withdrawalProviderReference: 'lj_wd_withdrawal-1',
+      transactionId: '12345',
+      attemptTransferId: '12345',
+    }])
+    .mockResolvedValueOnce([]);
+  mockPrisma.withdrawal.findMany.mockResolvedValue([]);
+  activeReconciliationEvent = {
+    id: 'reconciliation-event-1',
+    provider: 'FLUTTERWAVE',
+    providerEventId: 'withdrawal-reconciliation:withdrawal-1',
+    paymentReference: 'lj_wd_withdrawal-1',
+    transactionId: '12345',
+    attempts: 1,
+    processedAt: null,
+    processingStartedAt: new Date(),
+    claimToken: 'active-webhook-claim',
+    nextAttemptAt: null,
+  };
+
+  await expect(reconcilePendingWithdrawals()).resolves.toEqual([]);
+
+  expect(activeReconciliationEvent.processedAt).toBeNull();
+  expect(activeReconciliationEvent.claimToken).toBe('active-webhook-claim');
+  expect(activeReconciliationEvent.processingStartedAt).toBeInstanceOf(Date);
+});
+
+test('finalized recovery can complete an expired lease exactly once across simultaneous workers', async () => {
+  const tx = setupFlutterwaveOutcome({
+    transfer: null,
+    attemptReference: '12345',
+  });
+  mockPrisma.$queryRaw
+    .mockResolvedValueOnce([{
+      provider: 'FLUTTERWAVE',
+      providerEventId: 'withdrawal-reconciliation:withdrawal-1',
+      withdrawalId,
+      paymentReference: 'lj_wd_withdrawal-1',
+      withdrawalProviderReference: 'lj_wd_withdrawal-1',
+      transactionId: '12345',
+      attemptTransferId: '12345',
+    }])
+    .mockResolvedValueOnce([]);
+  mockPrisma.withdrawal.findMany.mockResolvedValue([]);
+  activeReconciliationEvent = {
+    id: 'reconciliation-event-1',
+    provider: 'FLUTTERWAVE',
+    providerEventId: 'withdrawal-reconciliation:withdrawal-1',
+    paymentReference: 'lj_wd_withdrawal-1',
+    transactionId: '12345',
+    attempts: 1,
+    processedAt: null,
+    processingStartedAt: new Date(Date.now() - 10 * 60 * 1000),
+    claimToken: 'expired-claim',
+    nextAttemptAt: null,
+  };
+  tx.$queryRaw.mockReset().mockResolvedValue([{ provider: 'FLUTTERWAVE', providerEventId: 'withdrawal-reconciliation:withdrawal-1' }]);
+
+  await Promise.all([reconcilePendingWithdrawals(), reconcilePendingWithdrawals()]);
+
+  expect(activeReconciliationEvent.processedAt).toBeInstanceOf(Date);
+  expect(activeReconciliationEvent.claimToken).toBeNull();
+  expect(tx.wallet.update).not.toHaveBeenCalled();
+  expect(tx.financialLedgerEntry.create).not.toHaveBeenCalled();
+});
+
+test('failed finalized event recovery remains eligible for a later retry', async () => {
+  const tx = setupFlutterwaveOutcome({
+    transfer: null,
+    attemptReference: '12345',
+  });
+  activeReconciliationEvent = {
+    id: 'reconciliation-event-1',
+    provider: 'FLUTTERWAVE',
+    providerEventId: 'withdrawal-reconciliation:withdrawal-1',
+    paymentReference: 'lj_wd_withdrawal-1',
+    transactionId: '12345',
+    attempts: 1,
+    processedAt: null,
+    processingStartedAt: null,
+    claimToken: null,
+    nextAttemptAt: null,
+  };
+  const candidate = [{
+    provider: 'FLUTTERWAVE',
+    providerEventId: 'withdrawal-reconciliation:withdrawal-1',
+    withdrawalId,
+    paymentReference: 'lj_wd_withdrawal-1',
+    withdrawalProviderReference: 'lj_wd_withdrawal-1',
+    transactionId: '12345',
+    attemptTransferId: '12345',
+  }];
+  mockPrisma.$queryRaw
+    .mockResolvedValueOnce(candidate)
+    .mockResolvedValueOnce([]);
+  mockPrisma.withdrawal.findMany.mockResolvedValue([]);
+  tx.$queryRaw.mockReset().mockResolvedValue([{ provider: 'FLUTTERWAVE', providerEventId: 'withdrawal-reconciliation:withdrawal-1' }]);
+  const updateEvent = mockPrisma.providerWebhookEvent.updateMany.getMockImplementation();
+  mockPrisma.providerWebhookEvent.updateMany
+    .mockRejectedValueOnce(new Error('event store temporarily unavailable'))
+    .mockImplementation(updateEvent);
+  const errorLog = jest.spyOn(console, 'error').mockImplementation(() => {});
+  try {
+    await reconcilePendingWithdrawals();
+    mockPrisma.$queryRaw
+      .mockResolvedValueOnce(candidate)
+      .mockResolvedValueOnce([]);
+    await reconcilePendingWithdrawals();
+  } finally {
+    errorLog.mockRestore();
+  }
+
+  expect(activeReconciliationEvent?.processedAt).toBeInstanceOf(Date);
+});
+
+test('withdrawal with a failed event creation is rediscovered and reconciled on the next run', async () => {
+  const tx = setupFlutterwaveOutcome({
+    transfer: {
+      id: 12345,
+      reference: 'lj_wd_withdrawal-1',
+      status: 'SUCCESSFUL',
+      amount: 1000,
+      currency: 'USD',
+    },
+    attemptReference: '12345',
+  });
+  mockPrisma.providerWebhookEvent.upsert.mockRejectedValueOnce(new Error('event store unavailable'));
+  mockPrisma.withdrawal.findMany.mockResolvedValue([]);
+  mockPrisma.$queryRaw
+    .mockResolvedValueOnce([])
+    .mockResolvedValueOnce([{ id: withdrawalId }])
+    .mockResolvedValueOnce([])
+    .mockResolvedValueOnce([{ id: withdrawalId }]);
+
+  const [firstResult] = await reconcilePendingWithdrawals();
+  expect(firstResult).toMatchObject({
+    withdrawalId,
+    status: 'PROCESSING',
+    unresolved: true,
+    error: { message: 'event store unavailable' },
+  });
+  expect(flutterwave.getFlutterwaveTransferById).not.toHaveBeenCalled();
+
+  const [retryResult] = await reconcilePendingWithdrawals();
+  expect(retryResult).toMatchObject({ withdrawalId, status: 'SUCCESSFUL' });
+  expect(flutterwave.getFlutterwaveTransferById).toHaveBeenCalledTimes(1);
+  expect(flutterwave.createFlutterwaveTransfer).not.toHaveBeenCalled();
   expect(tx.wallet.update).toHaveBeenCalledTimes(1);
   expect(tx.financialLedgerEntry.create).toHaveBeenCalledTimes(1);
 });
@@ -1315,6 +1692,60 @@ test('provider lookup failure leaves a withdrawal unresolved and never starts an
   expect(flutterwave.createFlutterwaveTransfer).not.toHaveBeenCalled();
   expect(tx.wallet.update).not.toHaveBeenCalled();
   expect(tx.financialLedgerEntry.create).not.toHaveBeenCalled();
+  expect(activeReconciliationEvent.attempts).toBe(1);
+  expect(activeReconciliationEvent.nextAttemptAt).toBeInstanceOf(Date);
+  expect(activeReconciliationEvent.lastError).toContain('provider lookup unavailable');
+  expect(mockPrisma.payoutAttempt.update).toHaveBeenCalledWith(expect.objectContaining({
+    data: { failureReason: expect.stringContaining('provider lookup unavailable') },
+  }));
+  await expect(reconcileWithdrawal(withdrawalId)).resolves.toMatchObject({
+    status: 'PROCESSING',
+    unresolved: true,
+    nextAttemptAt: activeReconciliationEvent.nextAttemptAt,
+  });
+  expect(flutterwave.getFlutterwaveTransferById).toHaveBeenCalledTimes(1);
+});
+
+test.each([
+  ['400', { status: 422, originalHttpStatus: 400 }],
+  ['401', { status: 503, originalHttpStatus: 401 }],
+  ['403', { status: 503, originalHttpStatus: 403 }],
+  ['429', { status: 422, originalHttpStatus: 429 }],
+  ['500', { status: 502, originalHttpStatus: 500 }],
+  ['503', { status: 502, originalHttpStatus: 503 }],
+  ['timeout', { status: 502, outcomeUnknown: true }],
+])('Flutterwave lookup HTTP %s remains unresolved and is retried', async (_label, errorDetails) => {
+  const tx = setupFlutterwaveOutcome({
+    transfer: null,
+    attemptReference: '12345',
+  });
+  flutterwave.getFlutterwaveTransferById.mockRejectedValue(Object.assign(new Error('temporary provider lookup error'), errorDetails));
+  const logError = jest.spyOn(console, 'error').mockImplementation(() => {});
+
+  try {
+    await expect(reconcileWithdrawal(withdrawalId)).rejects.toMatchObject(errorDetails);
+  } finally {
+    logError.mockRestore();
+  }
+
+  expect(activeReconciliationEvent.nextAttemptAt).toBeInstanceOf(Date);
+  expect(activeReconciliationEvent.lastError).toContain('temporary provider lookup error');
+  expect(tx.wallet.update).not.toHaveBeenCalled();
+  expect(tx.financialLedgerEntry.create).not.toHaveBeenCalled();
+  expect(flutterwave.createFlutterwaveTransfer).not.toHaveBeenCalled();
+});
+
+test('withdrawal reconciliation batch size is clamped and bounded', async () => {
+  mockPrisma.withdrawal.findMany.mockResolvedValue([]);
+  mockPrisma.providerWebhookEvent.findMany.mockResolvedValue([]);
+  mockPrisma.$queryRaw.mockResolvedValue([]);
+  await reconcilePendingWithdrawals({ batchSize: 5000 });
+
+  expect(mockPrisma.providerWebhookEvent.findMany).toHaveBeenCalledWith(expect.objectContaining({ take: 100 }));
+  expect(mockPrisma.withdrawal.findMany).toHaveBeenCalledWith(expect.objectContaining({
+    where: { status: 'PROCESSING', provider: 'PAYSTACK' },
+    take: 100,
+  }));
 });
 
 test('amount mismatch does not finalize a provider result', async () => {

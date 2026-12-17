@@ -133,9 +133,19 @@ const transactionSelect = {
   balanceAfter: true,
 };
 
+const transactionStatus = (entryType) => ({
+  WALLET_CREDIT: 'CREDITED',
+  WITHDRAWAL_RESERVED: 'PROCESSING',
+  WITHDRAWAL_SUCCESSFUL: 'SUCCESSFUL',
+  WITHDRAWAL_FEE: 'SUCCESSFUL',
+  WITHDRAWAL_FAILED_REVERSAL: 'FAILED',
+  WITHDRAWAL_FEE_REVERSAL: 'REVERSED',
+}[entryType] ?? null);
+
 const mapTransaction = (entry) => ({
   id: entry.id,
   type: entry.entryType,
+  status: transactionStatus(entry.entryType),
   amount: decimalToString(entry.amount),
   currency: entry.currency,
   description: entry.description,

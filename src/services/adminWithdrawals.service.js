@@ -45,6 +45,31 @@ const isConfirmedSuccessful = (withdrawal) => withdrawal.status === 'SUCCESSFUL'
     'WITHDRAWAL_SUCCESSFUL',
     withdrawal.payout.amount,
   ));
+const successfulConsistencyWarnings = (withdrawal) => {
+  if (withdrawal.status !== 'SUCCESSFUL') return [];
+  const warnings = [];
+  if (!withdrawal.payout) {
+    warnings.push('Successful withdrawal has no associated payout record.');
+    warnings.push('Successful payout ledger entry is missing or does not match the withdrawal.');
+    return warnings;
+  }
+  if (withdrawal.payout.status !== 'SUCCESSFUL') {
+    warnings.push(`Withdrawal is SUCCESSFUL but payout is ${withdrawal.payout.status}.`);
+  }
+  if (amountToCents(withdrawal.payout.amount) !== amountToCents(withdrawal.payoutAmount)) {
+    warnings.push('Payout amount does not match the withdrawal net payout amount.');
+  }
+  const hasMatchingSuccessLedger = (withdrawal.ledgerEntries ?? []).some((entry) => matchesLedgerEntry(
+    withdrawal,
+    entry,
+    'WITHDRAWAL_SUCCESSFUL',
+    withdrawal.payout.amount,
+  ));
+  if (!hasMatchingSuccessLedger) {
+    warnings.push('Successful payout ledger entry is missing or does not match the payout.');
+  }
+  return warnings;
+};
 
 const sanitizeProviderMessage = (message) => {
   if (typeof message !== 'string' || !message.trim()) return null;
@@ -93,7 +118,7 @@ const buildWhere = ({ currency, provider, from, to, search, seeker, status }) =>
   } else if (status === 'FAILED') {
     conditions.push({ status: 'FAILED' });
   } else if (status === 'PROCESSING') {
-    conditions.push({ OR: [{ status: 'PROCESSING' }, { status: 'SUCCESSFUL' }] });
+    conditions.push({ status: 'PROCESSING' });
   } else if (status) {
     conditions.push({ status });
   }
@@ -154,6 +179,7 @@ const buildSummaries = (groups, reversalGroups, successfulWithdrawals, selectedS
         failed: 0,
         reversed: 0,
         cancelled: 0,
+        inconsistentSuccessful: 0,
         totalSuccessfullyPaidCents: 0n,
         pendingAmountCents: 0n,
         processingAmountCents: 0n,
@@ -169,19 +195,14 @@ const buildSummaries = (groups, reversalGroups, successfulWithdrawals, selectedS
   for (const withdrawal of successfulWithdrawals) {
     if (!successfulByCurrency.has(withdrawal.currency)) {
       successfulByCurrency.set(withdrawal.currency, {
-        count: 0,
         paidCents: 0n,
         inconsistentCount: 0,
-        inconsistentAmountCents: 0n,
       });
     }
     const summary = successfulByCurrency.get(withdrawal.currency);
-    if (isConfirmedSuccessful(withdrawal)) {
-      summary.count += 1;
-      summary.paidCents += amountToCents(withdrawal.payout.amount);
-    } else {
+    summary.paidCents += amountToCents(withdrawal.payoutAmount);
+    if (!isConfirmedSuccessful(withdrawal)) {
       summary.inconsistentCount += 1;
-      summary.inconsistentAmountCents += amountToCents(withdrawal.payoutAmount);
     }
   }
 
@@ -209,22 +230,8 @@ const buildSummaries = (groups, reversalGroups, successfulWithdrawals, selectedS
 
   for (const [currency, successful] of successfulByCurrency) {
     const summary = getSummary(currency);
-    if (selectedStatus === 'SUCCESSFUL') {
-      summary.successful = successful.count;
-      summary.totalSuccessfullyPaidCents = successful.paidCents;
-      summary.totalWithdrawals = successful.count;
-    } else if (selectedStatus === 'PROCESSING') {
-      summary.successful = 0;
-      summary.totalSuccessfullyPaidCents = 0n;
-      summary.totalWithdrawals -= successful.count;
-      summary.processing += successful.inconsistentCount;
-      summary.processingAmountCents += successful.inconsistentAmountCents;
-    } else {
-      summary.successful = successful.count;
-      summary.totalSuccessfullyPaidCents = successful.paidCents;
-      summary.processing += successful.inconsistentCount;
-      summary.processingAmountCents += successful.inconsistentAmountCents;
-    }
+    summary.inconsistentSuccessful = successful.inconsistentCount;
+    summary.totalSuccessfullyPaidCents = successful.paidCents;
   }
 
   if (!selectedStatus) {
@@ -284,7 +291,6 @@ const listSelect = {
 
 const mapWithdrawal = (withdrawal) => {
   const reversed = isReversed(withdrawal);
-  const successful = isConfirmedSuccessful(withdrawal);
   return {
     id: withdrawal.id,
     seeker: {
@@ -295,7 +301,8 @@ const mapWithdrawal = (withdrawal) => {
     amount: decimalToString(withdrawal.amount),
     currency: withdrawal.currency,
     provider: withdrawal.provider,
-    status: reversed ? 'REVERSED' : withdrawal.status === 'SUCCESSFUL' && !successful ? 'PROCESSING' : withdrawal.status,
+    status: reversed ? 'REVERSED' : withdrawal.status,
+    financialConsistencyWarnings: successfulConsistencyWarnings(withdrawal),
     requestedAt: withdrawal.requestedAt,
     updatedAt: withdrawal.updatedAt,
     providerReference: withdrawal.payout?.providerReference ?? withdrawal.providerReference,
@@ -363,7 +370,7 @@ export const listAdminWithdrawals = async (filters) => {
         where: reversalSummaryWhere(filters),
         select: reversalSummarySelect,
       }),
-    filters.status && !['SUCCESSFUL', 'PROCESSING'].includes(filters.status)
+    filters.status && filters.status !== 'SUCCESSFUL'
       ? Promise.resolve([])
       : prisma.withdrawal.findMany({
         where: {
@@ -463,19 +470,20 @@ const buildTimeline = ({ withdrawal, payout, attempts, ledgerEntries, auditLogs,
     });
   }
   for (const event of webhookEvents) {
+    const isReconciliation = event.eventType === 'withdrawal.reconciliation';
     timeline.push({
       id: `webhook-received-${event.id}`,
-      type: 'webhook',
-      title: 'Provider webhook received',
-      status: event.processedAt ? 'PROCESSED' : 'PENDING',
-      detail: event.eventType,
+      type: isReconciliation ? 'reconciliation' : 'webhook',
+      title: isReconciliation ? 'Withdrawal reconciliation scheduled' : 'Provider webhook received',
+      status: event.processedAt ? 'PROCESSED' : event.nextAttemptAt ? 'RETRY_SCHEDULED' : 'PENDING',
+      detail: sanitizeProviderMessage(event.lastError) ?? event.eventType,
       occurredAt: event.createdAt,
     });
     if (event.processedAt) {
       timeline.push({
         id: `webhook-processed-${event.id}`,
-        type: 'webhook',
-        title: 'Provider webhook processed',
+        type: isReconciliation ? 'reconciliation' : 'webhook',
+        title: isReconciliation ? 'Withdrawal reconciliation completed' : 'Provider webhook processed',
         detail: sanitizeProviderMessage(event.lastError),
         occurredAt: event.processedAt,
       });
@@ -567,7 +575,17 @@ export const getAdminWithdrawal = async (id) => {
       ? prisma.providerWebhookEvent.findMany({
         where: { paymentReference: { in: references }, provider: { in: providerIds } },
         orderBy: [{ createdAt: 'asc' }, { id: 'asc' }],
-        select: { id: true, provider: true, eventType: true, attempts: true, lastError: true, createdAt: true, processedAt: true },
+        select: {
+          id: true,
+          provider: true,
+          eventType: true,
+          attempts: true,
+          lastError: true,
+          nextAttemptAt: true,
+          transactionId: true,
+          createdAt: true,
+          processedAt: true,
+        },
       })
       : Promise.resolve([]),
   ]);
@@ -575,8 +593,9 @@ export const getAdminWithdrawal = async (id) => {
     (latest, audit) => (audit.action === 'RECONCILED' ? audit.createdAt : latest),
     null,
   );
+  const reconciliationJob = webhookEvents.find((event) => event.eventType === 'withdrawal.reconciliation');
   const reversed = isReversed({ ...withdrawal, ledgerEntries });
-  const successful = isConfirmedSuccessful({ ...withdrawal, ledgerEntries });
+  const consistencyWarnings = successfulConsistencyWarnings({ ...withdrawal, ledgerEntries });
   const attempts = (payout?.attempts ?? []).map((attempt) => ({
     ...attempt,
     failureReason: sanitizeProviderMessage(attempt.failureReason),
@@ -592,7 +611,8 @@ export const getAdminWithdrawal = async (id) => {
     withdrawalFeeAmount: decimalToString(withdrawal.withdrawalFeeAmount),
     payoutAmount: decimalToString(withdrawal.payoutAmount),
     currency: withdrawal.currency,
-    status: reversed ? 'REVERSED' : withdrawal.status === 'SUCCESSFUL' && !successful ? 'PROCESSING' : withdrawal.status,
+    status: reversed ? 'REVERSED' : withdrawal.status,
+    financialConsistencyWarnings: consistencyWarnings,
     provider: withdrawal.provider,
     providerReference: payout?.providerReference ?? withdrawal.providerReference,
     requestedAt: withdrawal.requestedAt,
@@ -616,6 +636,10 @@ export const getAdminWithdrawal = async (id) => {
       status: payout?.status ?? withdrawal.status,
       lastReconciliationAt: lastReconciliation,
       reconciliationTimestampRecorded: Boolean(lastReconciliation),
+      reconciliationAttempts: reconciliationJob?.attempts ?? 0,
+      nextReconciliationAt: reconciliationJob?.nextAttemptAt ?? null,
+      lastReconciliationError: sanitizeProviderMessage(reconciliationJob?.lastError),
+      verifiedTransferId: reconciliationJob?.transactionId ?? null,
     },
     payout: payout ? {
       id: payout.id,
@@ -652,6 +676,8 @@ export const getAdminWithdrawal = async (id) => {
       eventType: event.eventType,
       attempts: event.attempts,
       lastError: sanitizeProviderMessage(event.lastError),
+      nextAttemptAt: event.nextAttemptAt,
+      transactionId: event.transactionId,
       createdAt: event.createdAt,
       processedAt: event.processedAt,
     })),

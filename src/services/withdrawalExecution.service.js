@@ -1,3 +1,4 @@
+import { randomUUID } from 'node:crypto';
 import { Prisma } from '@prisma/client';
 import { prisma } from '../config/database.js';
 import { decryptPayoutIdentifier } from '../utils/payoutEncryption.js';
@@ -7,6 +8,7 @@ import {
   getFlutterwaveTransferById,
   isFlutterwaveConfigured,
   normalizeFlutterwaveTransferStatus,
+  sanitizeFlutterwaveProviderMessage,
 } from './flutterwave.service.js';
 import {
   createPaystackTransfer,
@@ -24,6 +26,11 @@ import { FLUTTERWAVE_NIGERIAN_DOM_USD_AVAILABLE } from '../config/payoutCountrie
 
 const finalizedStatuses = new Set(['SUCCESSFUL', 'FAILED', 'CANCELLED']);
 export const withdrawalReference = (withdrawalId) => `lj_wd_${withdrawalId}`;
+const withdrawalReconciliationEventType = 'withdrawal.reconciliation';
+const withdrawalReconciliationEventId = (withdrawalId) => `withdrawal-reconciliation:${withdrawalId}`;
+const withdrawalReconciliationLeaseMs = 2 * 60 * 1000;
+const withdrawalReconciliationRetryDelaysMs = [60_000, 2 * 60_000, 5 * 60_000, 15 * 60_000, 30 * 60_000, 60 * 60_000];
+const withdrawalReconciliationMaxAttempts = 6;
 
 const withdrawalDetails = {
   id: true,
@@ -53,6 +60,249 @@ const withdrawalDetails = {
 
 const providerError = (message, status = 422) => Object.assign(new Error(message), { status });
 const preSubmissionError = (message, status = 409) => Object.assign(providerError(message, status), { preSubmissionFailure: true });
+const reconciliationEventWhere = (provider, withdrawalId) => ({
+  provider_providerEventId: {
+    provider,
+    providerEventId: withdrawalReconciliationEventId(withdrawalId),
+  },
+});
+const retryDelayForAttempt = (attempts) => withdrawalReconciliationRetryDelaysMs[
+  Math.min(Math.max(attempts - 1, 0), withdrawalReconciliationRetryDelaysMs.length - 1)
+];
+const reconciliationErrorMessage = (provider, error) => {
+  const httpStatus = Number.isInteger(error?.originalHttpStatus) ? error.originalHttpStatus : null;
+  const providerMessage = sanitizeFlutterwaveProviderMessage(
+    error?.providerMessage ?? error?.message,
+  );
+  const message = `${provider} transfer verification failed${httpStatus ? ` (HTTP ${httpStatus})` : ''}${providerMessage ? `: ${providerMessage}` : ''}`;
+  return message.slice(0, 500);
+};
+
+const ensureWithdrawalReconciliationEvent = async ({ withdrawal, transferId, now = new Date() }) => {
+  const where = reconciliationEventWhere(withdrawal.provider, withdrawal.id);
+  const event = await prisma.providerWebhookEvent.upsert({
+    where,
+    create: {
+      provider: withdrawal.provider,
+      providerEventId: withdrawalReconciliationEventId(withdrawal.id),
+      eventType: withdrawalReconciliationEventType,
+      paymentReference: withdrawal.providerReference,
+      transactionId: String(transferId),
+      nextAttemptAt: now,
+    },
+    update: {
+      eventType: withdrawalReconciliationEventType,
+      paymentReference: withdrawal.providerReference,
+    },
+  });
+  if (event.transactionId && event.transactionId !== String(transferId)) {
+    throw providerError('A different provider transfer is already associated with this withdrawal reconciliation', 409);
+  }
+  if (event.processedAt) {
+    await prisma.providerWebhookEvent.updateMany({
+      where: { ...where, processedAt: { not: null } },
+      data: {
+        processedAt: null,
+        processingStartedAt: null,
+        claimToken: null,
+        nextAttemptAt: now,
+        lastError: null,
+      },
+    });
+  }
+  if (!event.transactionId || event.processedAt) {
+    await prisma.providerWebhookEvent.updateMany({
+      where: {
+        ...where,
+        OR: [{ transactionId: null }, { transactionId: String(transferId) }],
+      },
+      data: { transactionId: String(transferId) },
+    });
+  }
+  const current = await prisma.providerWebhookEvent.findUnique({ where });
+  if (!current || current.transactionId !== String(transferId)) {
+    throw providerError('Withdrawal reconciliation event could not be associated with its transfer', 409);
+  }
+  return current;
+};
+
+const claimWithdrawalReconciliationEvent = async ({ provider, withdrawalId, now = new Date() }) => {
+  const where = reconciliationEventWhere(provider, withdrawalId);
+  const token = randomUUID();
+  const leaseCutoff = new Date(now.getTime() - withdrawalReconciliationLeaseMs);
+  const claimed = await prisma.providerWebhookEvent.updateMany({
+    where: {
+      ...where,
+      processedAt: null,
+      attempts: { lt: withdrawalReconciliationMaxAttempts },
+      OR: [
+        { processingStartedAt: null, nextAttemptAt: { lte: now } },
+        { processingStartedAt: { lt: leaseCutoff } },
+      ],
+    },
+    data: {
+      attempts: { increment: 1 },
+      processingStartedAt: now,
+      claimToken: token,
+      nextAttemptAt: null,
+    },
+  });
+  const event = await prisma.providerWebhookEvent.findUnique({ where });
+  if (!event || event.processedAt) return { state: 'processed', event };
+  if (claimed.count !== 1) {
+    return {
+      state: event.attempts >= withdrawalReconciliationMaxAttempts
+        ? 'exhausted'
+        : event.processingStartedAt && event.processingStartedAt > leaseCutoff
+          ? 'busy'
+          : 'not-due',
+      event,
+    };
+  }
+  return { state: 'claimed', event, token };
+};
+
+const releaseWithdrawalReconciliationClaim = async ({ provider, withdrawalId, token, attempts, error, now = new Date() }) => {
+  const retryAt = new Date(now.getTime() + retryDelayForAttempt(attempts));
+  const updated = await prisma.providerWebhookEvent.updateMany({
+    where: {
+      ...reconciliationEventWhere(provider, withdrawalId),
+      claimToken: token,
+      processedAt: null,
+    },
+    data: {
+      processingStartedAt: null,
+      claimToken: null,
+      nextAttemptAt: retryAt,
+      lastError: error,
+    },
+  });
+  if (updated.count !== 1) throw providerError('Withdrawal reconciliation claim expired before retry scheduling', 503);
+  return retryAt;
+};
+
+const completeWithdrawalReconciliation = async ({ provider, withdrawalId, token }) => {
+  const updated = await prisma.providerWebhookEvent.updateMany({
+    where: {
+      ...reconciliationEventWhere(provider, withdrawalId),
+      claimToken: token,
+      processedAt: null,
+    },
+    data: {
+      processedAt: new Date(),
+      processingStartedAt: null,
+      claimToken: null,
+      nextAttemptAt: null,
+      lastError: null,
+    },
+  });
+  if (updated.count !== 1) throw providerError('Withdrawal reconciliation claim expired before completion was recorded', 503);
+};
+
+const withdrawalIdFromReconciliationEventId = (providerEventId) => {
+  if (typeof providerEventId !== 'string') return null;
+  const prefix = `withdrawal-reconciliation:`;
+  if (!providerEventId.startsWith(prefix)) return null;
+  const withdrawalId = providerEventId.slice(prefix.length);
+  return withdrawalId || null;
+};
+
+const resolveFinalizedWithdrawalReconciliationEvents = async (limit) => {
+  const events = await prisma.$queryRaw`
+    SELECT e."provider", e."providerEventId", e."paymentReference", e."transactionId",
+           w."id" AS "withdrawalId", w."status" AS "withdrawalStatus",
+           w."providerReference" AS "withdrawalProviderReference",
+           latest_attempt."providerReference" AS "attemptTransferId"
+    FROM "ProviderWebhookEvent" AS e
+    JOIN "Withdrawal" AS w
+      ON w."provider" = e."provider"
+      AND w."providerReference" = e."paymentReference"
+      AND e."providerEventId" = 'withdrawal-reconciliation:' || w."id"::text
+    LEFT JOIN "Payout" AS p ON p."withdrawalId" = w."id"
+    LEFT JOIN LATERAL (
+      SELECT a."providerReference"
+      FROM "PayoutAttempt" AS a
+      WHERE a."payoutId" = p."id"
+      ORDER BY a."attemptNumber" DESC, a."createdAt" DESC
+      LIMIT 1
+    ) AS latest_attempt ON TRUE
+    WHERE e."eventType" = ${withdrawalReconciliationEventType}
+      AND e."processedAt" IS NULL
+      AND w."status" IN ('SUCCESSFUL', 'FAILED', 'CANCELLED')
+      AND w."providerReference" IS NOT NULL
+    ORDER BY e."createdAt" ASC, e."id" ASC
+    LIMIT ${limit}
+  `;
+  for (const event of events) {
+    try {
+      const withdrawalId = withdrawalIdFromReconciliationEventId(event.providerEventId);
+      if (!withdrawalId || withdrawalId !== event.withdrawalId) continue;
+      if (!event.paymentReference || event.paymentReference !== event.withdrawalProviderReference) continue;
+      if (!event.transactionId || !event.attemptTransferId || event.transactionId !== event.attemptTransferId) continue;
+      const now = new Date();
+      const leaseCutoff = new Date(now.getTime() - withdrawalReconciliationLeaseMs);
+      await prisma.$transaction(async (transaction) => {
+        const eligible = await transaction.$queryRaw`
+          SELECT e."provider", e."providerEventId"
+          FROM "ProviderWebhookEvent" AS e
+          JOIN "Withdrawal" AS w
+            ON w."provider" = e."provider"
+            AND w."id" = ${withdrawalId}
+            AND w."providerReference" = e."paymentReference"
+            AND e."providerEventId" = ${withdrawalReconciliationEventId(withdrawalId)}
+          LEFT JOIN "Payout" AS p ON p."withdrawalId" = w."id"
+          LEFT JOIN LATERAL (
+            SELECT a."providerReference"
+            FROM "PayoutAttempt" AS a
+            WHERE a."payoutId" = p."id"
+            ORDER BY a."attemptNumber" DESC, a."createdAt" DESC
+            LIMIT 1
+          ) AS latest_attempt ON TRUE
+          WHERE e."provider" = ${event.provider}
+            AND e."providerEventId" = ${event.providerEventId}
+            AND e."eventType" = ${withdrawalReconciliationEventType}
+            AND e."processedAt" IS NULL
+            AND e."transactionId" IS NOT NULL
+            AND e."transactionId" = latest_attempt."providerReference"
+            AND w."status" IN ('SUCCESSFUL', 'FAILED', 'CANCELLED')
+            AND (e."processingStartedAt" IS NULL OR e."processingStartedAt" < ${leaseCutoff})
+            AND (e."claimToken" IS NULL OR e."processingStartedAt" < ${leaseCutoff})
+          FOR UPDATE OF e, w
+          LIMIT 1
+        `;
+        if (!eligible.length) return;
+        const eventStore = transaction.providerWebhookEvent ?? prisma.providerWebhookEvent;
+        await eventStore.updateMany({
+          where: {
+            provider_providerEventId: {
+              provider: event.provider,
+              providerEventId: event.providerEventId,
+            },
+            processedAt: null,
+            OR: [
+              { processingStartedAt: null },
+              { processingStartedAt: { lt: leaseCutoff } },
+            ],
+          },
+          data: {
+            processedAt: now,
+            processingStartedAt: null,
+            claimToken: null,
+            nextAttemptAt: null,
+            lastError: null,
+          },
+        });
+      });
+    } catch (error) {
+      console.error('Finalized withdrawal reconciliation event could not be resolved', {
+        provider: event.provider,
+        providerEventId: event.providerEventId,
+        errorName: error instanceof Error ? error.name : 'UnknownError',
+      });
+    }
+  }
+};
+
 const decryptDestinationValue = (encryptedValue, message) => {
   try {
     const value = decryptPayoutIdentifier(encryptedValue);
@@ -252,14 +502,15 @@ const applyOutcome = async ({ withdrawalId, status, providerTransfer, preSubmiss
   }
   if (status === 'SUCCESSFUL' || status === 'FAILED' || isReversal) assertTransferMatchesWithdrawal(withdrawal, providerTransfer, provider);
   if (status === 'SUCCESSFUL') {
+    const processedAt = new Date();
     const walletRows = await transaction.$queryRaw`SELECT "id", "pendingWithdrawalBalance" FROM "Wallet" WHERE "id" = ${withdrawal.walletId} AND "currency" = ${withdrawal.currency} FOR UPDATE`;
     const wallet = walletRows[0];
     if (!wallet || new Prisma.Decimal(wallet.pendingWithdrawalBalance).lt(withdrawal.amount)) throw providerError('Reserved withdrawal balance is inconsistent', 409);
     await transaction.wallet.update({ where: { id: withdrawal.walletId }, data: { pendingWithdrawalBalance: { decrement: withdrawal.amount }, version: { increment: 1 } } });
-    await transaction.withdrawal.update({ where: { id: withdrawal.id }, data: { status: 'SUCCESSFUL', completedAt: new Date(), failureReason: null } });
-    await transaction.payout.update({ where: { id: withdrawal.payout.id }, data: { status: 'SUCCESSFUL', processedAt: new Date(), providerReference } });
+    await transaction.withdrawal.update({ where: { id: withdrawal.id }, data: { status: 'SUCCESSFUL', completedAt: processedAt, failureReason: null } });
+    await transaction.payout.update({ where: { id: withdrawal.payout.id }, data: { status: 'SUCCESSFUL', processedAt, providerReference } });
     if (attempt) {
-      const attemptData = { status: 'SUCCESSFUL', processedAt: new Date() };
+      const attemptData = { status: 'SUCCESSFUL', processedAt };
       const attemptTransferReference = provider === 'FLUTTERWAVE'
         ? (providerTransfer?.id === undefined || providerTransfer?.id === null ? null : String(providerTransfer.id))
         : (providerTransfer?.id ? String(providerTransfer.id) : providerReference);
@@ -274,6 +525,7 @@ const applyOutcome = async ({ withdrawalId, status, providerTransfer, preSubmiss
   }
 
   if (status === 'FAILED' || isReversal) {
+    const processedAt = new Date();
     const walletRows = await transaction.$queryRaw`SELECT "id", "availableBalance", "pendingWithdrawalBalance" FROM "Wallet" WHERE "id" = ${withdrawal.walletId} AND "currency" = ${withdrawal.currency} FOR UPDATE`;
     const wallet = walletRows[0];
     const releasesPendingReservation = !isReversal || reversalWhileProcessing;
@@ -289,10 +541,10 @@ const applyOutcome = async ({ withdrawalId, status, providerTransfer, preSubmiss
       },
     });
     const failureReason = providerTransfer?.failure_reason || providerTransfer?.complete_message || `${provider} transfer failed`;
-    await transaction.withdrawal.update({ where: { id: withdrawal.id }, data: { status: 'FAILED', failedAt: new Date(), failureReason } });
-    await transaction.payout.update({ where: { id: withdrawal.payout.id }, data: { status: 'FAILED', failedAt: new Date(), failureReason, providerReference } });
+    await transaction.withdrawal.update({ where: { id: withdrawal.id }, data: { status: 'FAILED', failedAt: processedAt, failureReason } });
+    await transaction.payout.update({ where: { id: withdrawal.payout.id }, data: { status: 'FAILED', failedAt: processedAt, failureReason, providerReference } });
     if (attempt) {
-      const attemptData = { status: 'FAILED', processedAt: new Date(), failureReason };
+      const attemptData = { status: 'FAILED', processedAt, failureReason };
       const attemptTransferReference = provider === 'FLUTTERWAVE'
         ? (providerTransfer?.id === undefined || providerTransfer?.id === null ? null : String(providerTransfer.id))
         : (providerTransfer?.id ? String(providerTransfer.id) : providerReference);
@@ -314,21 +566,7 @@ const applyOutcome = async ({ withdrawalId, status, providerTransfer, preSubmiss
   return { status: 'PROCESSING' };
 });
 
-export const reconcileWithdrawal = async (withdrawalId) => {
-  const withdrawal = await prisma.withdrawal.findUnique({ where: { id: withdrawalId }, select: { id: true, status: true, provider: true, providerReference: true, payout: { select: { attempts: { orderBy: [{ attemptNumber: 'desc' }], take: 1, select: { providerReference: true, failureReason: true } } } } } });
-  if (!withdrawal) throw providerError('Withdrawal not found', 404);
-  if (finalizedStatuses.has(withdrawal.status) && withdrawal.status !== 'SUCCESSFUL') return { alreadyFinalized: true, status: withdrawal.status };
-  if (!['PAYSTACK', 'FLUTTERWAVE'].includes(withdrawal.provider) || !withdrawal.providerReference) throw providerError('Withdrawal is not ready for provider reconciliation', 422);
-  const transferCode = withdrawal.payout?.attempts?.[0]?.providerReference;
-  if (withdrawal.provider === 'FLUTTERWAVE' && !transferCode) {
-    return {
-      status: 'PROCESSING',
-      unresolved: true,
-      manualReviewRequired: true,
-      message: withdrawal.payout?.attempts?.[0]?.failureReason
-        ?? 'Flutterwave did not return a transfer ID. Keep the reservation and reconcile manually; do not submit another payout.',
-    };
-  }
+const recordWithdrawalReconciliationAudit = async ({ withdrawal, transferId, attempts }) => {
   try {
     await prisma.financialAuditLog.create({
       data: {
@@ -338,7 +576,11 @@ export const reconcileWithdrawal = async (withdrawalId) => {
         fromStatus: withdrawal.status,
         toStatus: withdrawal.status,
         reason: 'Provider reconciliation attempted',
-        metadata: { provider: withdrawal.provider },
+        metadata: {
+          provider: withdrawal.provider,
+          ...(transferId ? { transferId: String(transferId) } : {}),
+          ...(attempts ? { attempt: attempts } : {}),
+        },
       },
     });
   } catch (error) {
@@ -348,6 +590,170 @@ export const reconcileWithdrawal = async (withdrawalId) => {
       errorName: error instanceof Error ? error.name : 'UnknownError',
     });
   }
+};
+
+const reconcileProcessingFlutterwaveWithdrawal = async ({ withdrawal, transferCode, attempt }) => {
+  const now = new Date();
+  await ensureWithdrawalReconciliationEvent({
+    withdrawal,
+    transferId: transferCode,
+    now,
+  });
+  const claim = await claimWithdrawalReconciliationEvent({
+    provider: 'FLUTTERWAVE',
+    withdrawalId: withdrawal.id,
+    now,
+  });
+  if (claim.state !== 'claimed') {
+    if (claim.state === 'exhausted') {
+      return {
+        status: 'PROCESSING',
+        unresolved: true,
+        reconciliationExhausted: true,
+        ...(claim.event?.nextAttemptAt ? { nextAttemptAt: claim.event.nextAttemptAt } : {}),
+      };
+    }
+    if (claim.state === 'busy') {
+      const latest = await prisma.withdrawal.findUnique({
+        where: { id: withdrawal.id },
+        select: { status: true },
+      });
+      if (latest && finalizedStatuses.has(latest.status)) {
+        return { alreadyFinalized: true, status: latest.status };
+      }
+    }
+    return {
+      status: 'PROCESSING',
+      unresolved: true,
+      ...(claim.event?.nextAttemptAt ? { nextAttemptAt: claim.event.nextAttemptAt } : {}),
+      ...(claim.state === 'busy' ? { reconciliationInProgress: true } : {}),
+    };
+  }
+
+  await recordWithdrawalReconciliationAudit({
+    withdrawal,
+    transferId: transferCode,
+    attempts: claim.event.attempts,
+  });
+
+  try {
+    const transfer = await getFlutterwaveTransferById(transferCode);
+    if (String(transfer.id) !== String(transferCode)) {
+      throw providerError('Flutterwave transfer ID does not match the saved withdrawal attempt', 409);
+    }
+    assertTransferMatchesWithdrawal(withdrawal, transfer, 'FLUTTERWAVE');
+    const status = normalizeFlutterwaveTransferStatus(transfer.status);
+    if (status === 'PROCESSING') {
+      const retryAt = await releaseWithdrawalReconciliationClaim({
+        provider: 'FLUTTERWAVE',
+        withdrawalId: withdrawal.id,
+        token: claim.token,
+        attempts: claim.event.attempts,
+        error: `Flutterwave reports transfer status ${String(transfer.status).toUpperCase()}`,
+      });
+      if (attempt?.id) {
+        await prisma.payoutAttempt.update({ where: { id: attempt.id }, data: { failureReason: null } });
+      }
+      return { status: 'PROCESSING', unresolved: true, nextAttemptAt: retryAt };
+    }
+
+    const result = await applyOutcome({ withdrawalId: withdrawal.id, status, providerTransfer: transfer });
+    if (result.status === 'PROCESSING') {
+      const retryAt = await releaseWithdrawalReconciliationClaim({
+        provider: 'FLUTTERWAVE',
+        withdrawalId: withdrawal.id,
+        token: claim.token,
+        attempts: claim.event.attempts,
+        error: `Flutterwave reports transfer status ${String(transfer.status).toUpperCase()}`,
+      });
+      return { ...result, unresolved: true, nextAttemptAt: retryAt };
+    }
+    try {
+      await completeWithdrawalReconciliation({
+        provider: 'FLUTTERWAVE',
+        withdrawalId: withdrawal.id,
+        token: claim.token,
+      });
+    } catch (error) {
+      console.error('Finalized withdrawal reconciliation event completion failed', {
+        withdrawalId: withdrawal.id,
+        status: result.status,
+        errorName: error instanceof Error ? error.name : 'UnknownError',
+      });
+      return { ...result, reconciliationEventPending: true };
+    }
+    return result;
+  } catch (error) {
+    const diagnostic = reconciliationErrorMessage('Flutterwave', error);
+    if (attempt?.id) {
+      await prisma.payoutAttempt.update({
+        where: { id: attempt.id },
+        data: { failureReason: diagnostic },
+      });
+    }
+    const retryAt = await releaseWithdrawalReconciliationClaim({
+      provider: 'FLUTTERWAVE',
+      withdrawalId: withdrawal.id,
+      token: claim.token,
+      attempts: claim.event.attempts,
+      error: diagnostic,
+    });
+    console.error('Flutterwave withdrawal verification failed; retry scheduled', {
+      withdrawalId: withdrawal.id,
+      attempt: claim.event.attempts,
+      retryAt: retryAt.toISOString(),
+      errorName: error instanceof Error ? error.name : 'UnknownError',
+      status: Number.isInteger(error?.originalHttpStatus) ? error.originalHttpStatus : error?.status ?? null,
+    });
+    throw error;
+  }
+};
+
+export const reconcileWithdrawal = async (withdrawalId) => {
+  const withdrawal = await prisma.withdrawal.findUnique({
+    where: { id: withdrawalId },
+    select: {
+      id: true,
+      status: true,
+      provider: true,
+      providerReference: true,
+      currency: true,
+      payout: {
+        select: {
+          amount: true,
+          attempts: {
+            orderBy: [{ attemptNumber: 'desc' }],
+            take: 1,
+            select: { id: true, providerReference: true, failureReason: true },
+          },
+        },
+      },
+    },
+  });
+  if (!withdrawal) throw providerError('Withdrawal not found', 404);
+  if (finalizedStatuses.has(withdrawal.status)) {
+    return { alreadyFinalized: true, status: withdrawal.status };
+  }
+  if (!['PAYSTACK', 'FLUTTERWAVE'].includes(withdrawal.provider) || !withdrawal.providerReference) {
+    throw providerError('Withdrawal is not ready for provider reconciliation', 422);
+  }
+  const attempt = withdrawal.payout?.attempts?.[0];
+  const transferCode = attempt?.providerReference;
+  if (withdrawal.provider === 'FLUTTERWAVE' && !transferCode) {
+    return {
+      status: 'PROCESSING',
+      unresolved: true,
+      manualReviewRequired: true,
+      message: attempt?.failureReason
+        ?? 'Flutterwave did not return a transfer ID. Keep the reservation and reconcile manually; do not submit another payout.',
+    };
+  }
+  if (withdrawal.provider === 'FLUTTERWAVE' && withdrawal.status === 'PROCESSING') {
+    if (!withdrawal.payout?.amount) throw providerError('Withdrawal payout record is missing', 409);
+    return reconcileProcessingFlutterwaveWithdrawal({ withdrawal, transferCode, attempt });
+  }
+
+  await recordWithdrawalReconciliationAudit({ withdrawal, transferId: transferCode });
   const transfer = withdrawal.provider === 'FLUTTERWAVE'
     ? await getFlutterwaveTransferById(transferCode)
     : transferCode
@@ -629,7 +1035,80 @@ export const executePendingWithdrawals = async ({ batchSize = 25 } = {}) => {
 };
 
 export const reconcilePendingWithdrawals = async ({ batchSize = 25 } = {}) => {
-  const withdrawals = await prisma.withdrawal.findMany({ where: { status: 'PROCESSING', provider: { in: ['PAYSTACK', 'FLUTTERWAVE'] } }, orderBy: [{ processingAt: 'asc' }, { id: 'asc' }], take: Math.min(Math.max(Number(batchSize) || 25, 1), 100), select: { id: true } });
+  const limit = Math.min(Math.max(Number(batchSize) || 25, 1), 100);
+  const now = new Date();
+  const leaseCutoff = new Date(now.getTime() - withdrawalReconciliationLeaseMs);
+  await resolveFinalizedWithdrawalReconciliationEvents(limit);
+  const dueEvents = await prisma.providerWebhookEvent.findMany({
+    where: {
+      provider: 'FLUTTERWAVE',
+      eventType: withdrawalReconciliationEventType,
+      processedAt: null,
+      attempts: { lt: withdrawalReconciliationMaxAttempts },
+      OR: [
+        { processingStartedAt: null, nextAttemptAt: { lte: now } },
+        { processingStartedAt: { lt: leaseCutoff } },
+      ],
+    },
+    orderBy: [{ nextAttemptAt: 'asc' }, { createdAt: 'asc' }],
+    take: limit,
+    select: { providerEventId: true, paymentReference: true, transactionId: true },
+  });
+  const dueReferences = [...new Set(dueEvents.map(({ paymentReference }) => paymentReference).filter(Boolean))];
+  const dueWithdrawalIds = [
+    ...new Set(dueEvents
+      .map(({ providerEventId }) => withdrawalIdFromReconciliationEventId(providerEventId))
+      .filter(Boolean)),
+  ];
+  const dueFlutterwaveWithdrawals = dueReferences.length
+    ? await prisma.withdrawal.findMany({
+      where: {
+        status: 'PROCESSING',
+        provider: 'FLUTTERWAVE',
+        providerReference: { in: dueReferences },
+        ...(dueWithdrawalIds.length ? { id: { in: dueWithdrawalIds } } : {}),
+      },
+      orderBy: [{ processingAt: 'asc' }, { id: 'asc' }],
+      take: limit,
+      select: { id: true },
+    })
+    : [];
+  const unqueuedFlutterwaveIds = await prisma.$queryRaw`
+    SELECT w."id"
+    FROM "Withdrawal" AS w
+    JOIN "Payout" AS p ON p."withdrawalId" = w."id"
+    JOIN LATERAL (
+      SELECT a."providerReference"
+      FROM "PayoutAttempt" AS a
+      WHERE a."payoutId" = p."id"
+      ORDER BY a."attemptNumber" DESC
+      LIMIT 1
+    ) AS latest_attempt ON latest_attempt."providerReference" IS NOT NULL
+    WHERE w."status" = 'PROCESSING'
+      AND w."provider" = 'FLUTTERWAVE'
+      AND w."providerReference" IS NOT NULL
+      AND NOT EXISTS (
+        SELECT 1
+        FROM "ProviderWebhookEvent" AS e
+        WHERE e."provider" = 'FLUTTERWAVE'
+          AND e."providerEventId" = ${'withdrawal-reconciliation:'} || w."id"
+      )
+    ORDER BY w."processingAt" ASC NULLS FIRST, w."id" ASC
+    LIMIT ${limit}
+  `;
+  const paystackWithdrawals = await prisma.withdrawal.findMany({
+    where: { status: 'PROCESSING', provider: 'PAYSTACK' },
+    orderBy: [{ processingAt: 'asc' }, { id: 'asc' }],
+    take: limit,
+    select: { id: true },
+  });
+  const withdrawals = [
+    ...new Map([
+      ...dueFlutterwaveWithdrawals,
+      ...unqueuedFlutterwaveIds,
+      ...paystackWithdrawals,
+    ].map(({ id }) => [id, { id }])).values(),
+  ].slice(0, limit);
   const results = [];
   for (const withdrawal of withdrawals) {
     try {

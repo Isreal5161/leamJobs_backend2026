@@ -200,14 +200,23 @@ describe('seeker read-only payment endpoints', () => {
   });
 
   test('returns safe transaction and withdrawal fields without encrypted account data', async () => {
-    mockPrisma.financialLedgerEntry.findMany.mockResolvedValue([{ id: ledgerId, entryType: 'WALLET_CREDIT', amount: money('900.00'), currency: 'NGN', description: 'Credit', createdAt, balanceAfter: money('900.00') }]);
-    mockPrisma.withdrawal.findMany.mockResolvedValue([{ id: withdrawalId, amount: money('500.00'), currency: 'NGN', status: 'PENDING', requestedAt: createdAt, processingAt: null, completedAt: null, failedAt: null, failureReason: null, payoutAccount: { accountNumberLast4: '4280' } }]);
+    mockPrisma.financialLedgerEntry.findMany.mockResolvedValue([
+      { id: ledgerId, entryType: 'WALLET_CREDIT', amount: money('900.00'), currency: 'NGN', description: 'Credit', createdAt, balanceAfter: money('900.00') },
+      { id: '99999999-9999-4999-8999-999999999999', entryType: 'WITHDRAWAL_SUCCESSFUL', amount: money('500.00'), currency: 'NGN', description: 'Withdrawal completed', createdAt, balanceAfter: money('500.00') },
+    ]);
+    mockPrisma.withdrawal.findMany.mockResolvedValue([{ id: withdrawalId, amount: money('500.00'), currency: 'NGN', status: 'SUCCESSFUL', requestedAt: createdAt, processingAt: createdAt, completedAt: createdAt, failedAt: null, failureReason: null, payoutAccount: { accountNumberLast4: '4280' } }]);
 
     const transactions = await request(app).get('/api/seeker/payments/transactions').set('Authorization', `Bearer ${token()}`);
     const withdrawals = await request(app).get('/api/seeker/payments/withdrawals').set('Authorization', `Bearer ${token()}`);
 
     expect(transactions.status).toBe(200);
     expect(withdrawals.status).toBe(200);
+    expect(withdrawals.body.data.items[0]).toMatchObject({
+      id: withdrawalId,
+      status: 'SUCCESSFUL',
+      completedAt: createdAt.toISOString(),
+    });
+    expect(transactions.body.data.items.map(({ status }) => status)).toEqual(['CREDITED', 'SUCCESSFUL']);
     expect(withdrawals.body.data.items[0].paymentMethod).toEqual({ type: 'bank', last4: '4280' });
     expect(JSON.stringify(withdrawals.body)).not.toContain('encryptedAccountNumber');
     expect(mockPrisma.withdrawal.findMany).toHaveBeenCalledWith(expect.objectContaining({ where: { seekerId, currency: 'NGN' } }));

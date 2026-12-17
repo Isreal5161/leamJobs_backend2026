@@ -1,6 +1,7 @@
 import crypto from 'node:crypto';
 import { Prisma } from '@prisma/client';
 import { prisma } from '../config/database.js';
+import { sanitizeFlutterwaveProviderMessage } from './flutterwave.service.js';
 import { handleFlutterwaveWebhook as handleContractFlutterwaveWebhook } from './contractPayment.service.js';
 import { verifySeekerSubscriptionPayment } from './seekerSubscription.service.js';
 import { reconcileWithdrawal } from './withdrawalExecution.service.js';
@@ -104,19 +105,41 @@ const handleFlutterwaveWithdrawalWebhook = async ({ payload, withdrawal, transfe
   const eventWhere = { provider_providerEventId: { provider: 'FLUTTERWAVE', providerEventId } };
   try {
     await prisma.providerWebhookEvent.create({
-      data: { provider: 'FLUTTERWAVE', providerEventId, eventType: eventType || null, payloadHash },
+      data: {
+        provider: 'FLUTTERWAVE',
+        providerEventId,
+        eventType: eventType || null,
+        payloadHash,
+        paymentReference: withdrawal.providerReference,
+        transactionId: transferId,
+      },
     });
   } catch (error) {
     if (error?.code !== 'P2002') throw error;
     const existingEvent = await prisma.providerWebhookEvent.findUnique({
       where: eventWhere,
-      select: { payloadHash: true, processedAt: true },
+      select: { payloadHash: true, processedAt: true, paymentReference: true, transactionId: true },
     });
     if (!existingEvent) throw error;
     if (existingEvent.payloadHash !== payloadHash) {
       throw new FlutterwaveWebhookError('Flutterwave reused a webhook event identifier with different content', 409);
     }
+    if (existingEvent.paymentReference && existingEvent.paymentReference !== withdrawal.providerReference) {
+      throw new FlutterwaveWebhookError('Flutterwave webhook reference does not match the stored withdrawal', 409);
+    }
+    if (existingEvent.transactionId && existingEvent.transactionId !== transferId) {
+      throw new FlutterwaveWebhookError('Flutterwave webhook transfer ID does not match the stored withdrawal', 409);
+    }
     if (existingEvent.processedAt) return { duplicate: true };
+    if (!existingEvent.paymentReference || !existingEvent.transactionId) {
+      await prisma.providerWebhookEvent.update({
+        where: eventWhere,
+        data: {
+          paymentReference: withdrawal.providerReference,
+          transactionId: transferId,
+        },
+      });
+    }
   }
 
   try {
@@ -144,9 +167,19 @@ const handleFlutterwaveWithdrawalWebhook = async ({ payload, withdrawal, transfe
     await prisma.providerWebhookEvent.update({ where: eventWhere, data: { processedAt: new Date() } });
     return { duplicate: false, withdrawalId: withdrawal.id, ...result };
   } catch (error) {
-    if (!error?.status || error.status >= 500) {
-      await prisma.providerWebhookEvent.delete({ where: eventWhere }).catch(() => undefined);
-    }
+    const status = Number.isInteger(error?.originalHttpStatus)
+      ? error.originalHttpStatus
+      : Number.isInteger(error?.status) ? error.status : null;
+    const providerMessage = sanitizeFlutterwaveProviderMessage(
+      error?.providerMessage ?? error?.message,
+    );
+    await prisma.providerWebhookEvent.update({
+      where: eventWhere,
+      data: {
+        attempts: { increment: 1 },
+        lastError: `${status ? `HTTP_${status}` : 'WEBHOOK_RECONCILIATION_ERROR'}${providerMessage ? `: ${providerMessage}` : ''}`.slice(0, 500),
+      },
+    });
     throw error;
   }
 };

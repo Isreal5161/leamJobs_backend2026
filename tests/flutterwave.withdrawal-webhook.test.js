@@ -65,10 +65,34 @@ test('binds transfer webhook ID to the attempt and reconciles with Flutterwave',
     },
     data: { providerReference: '12345' },
   });
+  expect(mockPrisma.providerWebhookEvent.create).toHaveBeenCalledWith(expect.objectContaining({
+    data: expect.objectContaining({
+      paymentReference: reference,
+      transactionId: '12345',
+    }),
+  }));
   expect(reconcileWithdrawal).toHaveBeenCalledWith('withdrawal-1');
   expect(mockPrisma.providerWebhookEvent.update).toHaveBeenCalledWith(expect.objectContaining({
     data: { processedAt: expect.any(Date) },
   }));
+});
+
+test('records failed withdrawal webhook reconciliation for admin diagnostics', async () => {
+  reconcileWithdrawal.mockRejectedValue(Object.assign(new Error('provider lookup unavailable'), {
+    status: 502,
+    originalHttpStatus: 503,
+  }));
+
+  await expect(handleFlutterwaveWebhook({ payload })).rejects.toMatchObject({ status: 502 });
+
+  expect(mockPrisma.providerWebhookEvent.update).toHaveBeenCalledWith(expect.objectContaining({
+    where: { provider_providerEventId: { provider: 'FLUTTERWAVE', providerEventId: 'withdrawal:event-1' } },
+    data: expect.objectContaining({
+      attempts: { increment: 1 },
+      lastError: expect.stringContaining('HTTP_503'),
+    }),
+  }));
+  expect(mockPrisma.providerWebhookEvent.delete).not.toHaveBeenCalled();
 });
 
 test('does not reconcile an already processed duplicate webhook event', async () => {
@@ -113,7 +137,12 @@ test('a concurrent recovery association of transfer A blocks a webhook carrying 
     data: { providerReference: '98765' },
   });
   expect(reconcileWithdrawal).not.toHaveBeenCalled();
-  expect(mockPrisma.providerWebhookEvent.update).not.toHaveBeenCalled();
+  expect(mockPrisma.providerWebhookEvent.update).toHaveBeenCalledWith(expect.objectContaining({
+    data: expect.objectContaining({
+      attempts: { increment: 1 },
+      lastError: expect.stringContaining('HTTP_409'),
+    }),
+  }));
 });
 
 test('a webhook cannot replace an already associated different transfer ID', async () => {

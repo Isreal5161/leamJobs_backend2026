@@ -244,7 +244,7 @@ test('search supports withdrawal IDs and seeker names', async () => {
   });
 });
 
-test('successful, unknown processing, failed, reversed, and cancelled statuses remain distinct', async () => {
+test('successful status stays authoritative and missing ledger evidence is reported separately', async () => {
   const lifecycleRecords = [
     withdrawalRecord({ status: 'SUCCESSFUL', ledgerEntries: [{ entryType: 'WITHDRAWAL_SUCCESSFUL' }] }),
     withdrawalRecord({ id: '77777777-7777-4777-8777-777777777777', status: 'SUCCESSFUL', ledgerEntries: [] }),
@@ -280,16 +280,20 @@ test('successful, unknown processing, failed, reversed, and cancelled statuses r
 
   expect(response.status).toBe(200);
   expect(response.body.data.items.map(({ status }) => status)).toEqual([
-    'SUCCESSFUL', 'PROCESSING', 'PROCESSING', 'FAILED', 'REVERSED', 'CANCELLED',
+    'SUCCESSFUL', 'SUCCESSFUL', 'PROCESSING', 'FAILED', 'REVERSED', 'CANCELLED',
   ]);
+  expect(response.body.data.items[1].financialConsistencyWarnings).toContain(
+    'Successful payout ledger entry is missing or does not match the payout.',
+  );
   expect(response.body.data.summaryByCurrency[0]).toEqual(expect.objectContaining({
     totalWithdrawals: 6,
-    successful: 1,
-    processing: 2,
+    successful: 2,
+    inconsistentSuccessful: 1,
+    processing: 1,
     failed: 1,
     reversed: 1,
     cancelled: 1,
-    totalAwaitingProcessing: '58.00',
+    totalAwaitingProcessing: '29.00',
   }));
   expect(mockPrisma.providerWebhookEvent.findMany).not.toHaveBeenCalled();
 
@@ -303,7 +307,7 @@ test('successful, unknown processing, failed, reversed, and cancelled statuses r
   expect(cancelledFilterQuery.where.AND).toContainEqual({ status: 'CANCELLED' });
 });
 
-test('processing filter includes successful records without confirmation evidence and matches its summary', async () => {
+test('processing filter excludes successful records even when their payout evidence is inconsistent', async () => {
   const pendingConfirmation = withdrawalRecord({
     id: '77777777-7777-4777-8777-777777777777',
     status: 'SUCCESSFUL',
@@ -321,14 +325,13 @@ test('processing filter includes successful records without confirmation evidenc
   });
   mockPrisma.withdrawal.findMany.mockImplementation(async ({ where }) => {
     if (where.status === 'SUCCESSFUL') return [pendingConfirmation, confirmedSuccess];
-    if (where.AND?.some((condition) => condition.OR?.some(({ status }) => status === 'PROCESSING'))) {
-      return [pendingConfirmation, confirmedSuccess, processingWithdrawal];
+    if (where.AND?.some((condition) => condition.status === 'PROCESSING')) {
+      return [processingWithdrawal];
     }
     return [];
   });
   mockPrisma.withdrawal.groupBy.mockResolvedValueOnce([
     { currency: 'NGN', status: 'PROCESSING', _count: { _all: 1 }, _sum: { amount: '30.00', payoutAmount: '29.00' } },
-    { currency: 'NGN', status: 'SUCCESSFUL', _count: { _all: 2 }, _sum: { amount: '60.00', payoutAmount: '58.00' } },
   ]);
 
   const response = await request(app)
@@ -336,18 +339,70 @@ test('processing filter includes successful records without confirmation evidenc
     .set('Authorization', auth(adminId));
 
   expect(response.status).toBe(200);
-  expect(response.body.data.items.map(({ id }) => id)).toEqual(expect.arrayContaining([
-    pendingConfirmation.id,
-    processingWithdrawal.id,
-  ]));
+  expect(response.body.data.items.map(({ id }) => id)).toEqual([processingWithdrawal.id]);
   expect(response.body.data.items.every(({ status }) => status === 'PROCESSING')).toBe(true);
   expect(response.body.data.summaryByCurrency[0]).toEqual(expect.objectContaining({
-    totalWithdrawals: 2,
-    processing: 2,
+    totalWithdrawals: 1,
+    processing: 1,
     successful: 0,
     totalSuccessfullyPaid: '0.00',
-    totalAwaitingProcessing: '58.00',
+    totalAwaitingProcessing: '29.00',
   }));
+});
+
+test('detail keeps SUCCESSFUL status and reports payout and ledger inconsistencies', async () => {
+  mockPrisma.withdrawal.findUnique.mockResolvedValue({
+    id: withdrawalId,
+    walletId: 'wallet-id',
+    seekerId,
+    amount: '30.00',
+    withdrawalFeeAmount: '1.00',
+    payoutAmount: '29.00',
+    currency: 'NGN',
+    status: 'SUCCESSFUL',
+    provider: 'FLUTTERWAVE',
+    providerReference: 'lj_wd_reference',
+    payoutMethodSnapshot: 'BANK',
+    payoutCountrySnapshot: 'Nigeria',
+    bankNameSnapshot: 'Test Bank',
+    accountNameSnapshot: 'Ada Lovelace',
+    accountNumberLast4Snapshot: '1234',
+    requestedAt: new Date('2026-04-01T10:00:00.000Z'),
+    processingAt: new Date('2026-04-01T10:01:00.000Z'),
+    completedAt: new Date('2026-04-01T10:02:00.000Z'),
+    failedAt: null,
+    failureReason: null,
+    createdAt: new Date('2026-04-01T10:00:00.000Z'),
+    updatedAt: new Date('2026-04-01T10:02:00.000Z'),
+    seeker: person,
+    payout: {
+      id: '44444444-4444-4444-8444-444444444444',
+      amount: '29.00',
+      currency: 'NGN',
+      provider: 'FLUTTERWAVE',
+      providerReference: 'lj_wd_reference',
+      status: 'PROCESSING',
+      requestedAt: new Date('2026-04-01T10:01:00.000Z'),
+      processedAt: null,
+      failedAt: null,
+      failureReason: null,
+      createdAt: new Date('2026-04-01T10:01:00.000Z'),
+      updatedAt: new Date('2026-04-01T10:01:00.000Z'),
+      attempts: [],
+    },
+    ledgerEntries: [],
+  });
+
+  const response = await request(app)
+    .get(`/api/admin/withdrawals/${withdrawalId}`)
+    .set('Authorization', auth(adminId));
+
+  expect(response.status).toBe(200);
+  expect(response.body.data.status).toBe('SUCCESSFUL');
+  expect(response.body.data.financialConsistencyWarnings).toEqual(expect.arrayContaining([
+    'Withdrawal is SUCCESSFUL but payout is PROCESSING.',
+    'Successful payout ledger entry is missing or does not match the payout.',
+  ]));
 });
 
 test('failed withdrawals without prior success evidence remain failed', async () => {

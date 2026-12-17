@@ -626,12 +626,26 @@ test('rejects USD transfers with fractional amounts or incomplete metadata befor
 });
 
 test('fetches transfer status by provider transfer ID and normalizes lifecycle states', async () => {
-  fetchMock.mockResolvedValue(response({ status: 'success', data: { id: 12345, status: 'SUCCESSFUL' } }));
+  fetchMock.mockResolvedValue(response({
+    status: 'success',
+    data: { id: 12345, reference: 'lj_wd_usd', status: 'SUCCESSFUL', amount: 100, currency: 'USD' },
+  }));
 
   await expect(getFlutterwaveTransferById('12345')).resolves.toMatchObject({ status: 'SUCCESSFUL' });
   expect(fetchMock.mock.calls[0][0]).toBe('https://api.flutterwave.com/v3/transfers/12345');
+  expect(fetchMock.mock.calls[0][1].signal).toBeDefined();
   expect(normalizeFlutterwaveTransferStatus('NEW')).toBe('PROCESSING');
   expect(normalizeFlutterwaveTransferStatus('FAILED')).toBe('FAILED');
   expect(normalizeFlutterwaveTransferStatus('REVERSED')).toBe('REVERSED');
   await expect(getFlutterwaveTransferById('not-an-id')).rejects.toThrow(/valid Flutterwave transfer ID/);
+});
+
+test.each([
+  ['missing reference', { id: 12345, status: 'SUCCESSFUL', amount: 100, currency: 'USD' }],
+  ['different transfer ID', { id: 54321, reference: 'lj_wd_usd', status: 'SUCCESSFUL', amount: 100, currency: 'USD' }],
+  ['unknown status', { id: 12345, reference: 'lj_wd_usd', status: 'DONE', amount: 100, currency: 'USD' }],
+])('treats a malformed transfer lookup response with %s as unresolved', async (_label, data) => {
+  fetchMock.mockResolvedValue(response({ status: 'success', data }));
+
+  await expect(getFlutterwaveTransferById('12345')).rejects.toMatchObject({ outcomeUnknown: true });
 });

@@ -356,9 +356,25 @@ export const getFlutterwaveTransferById = async (transferId) => {
   if (!transferId || !/^\d+$/.test(String(transferId))) {
     throw new FlutterwaveRequestError('A valid Flutterwave transfer ID is required');
   }
-  const payload = await requestFlutterwave(`/transfers/${encodeURIComponent(transferId)}`, { method: 'GET' });
-  if (!payload?.data) throw new FlutterwaveRequestError('Flutterwave returned no transfer data');
-  return payload.data;
+  const payload = await requestFlutterwave(`/transfers/${encodeURIComponent(transferId)}`, {
+    method: 'GET',
+    timeoutMs: 15_000,
+  });
+  const transfer = payload?.data;
+  const validStatuses = new Set([
+    'SUCCESSFUL', 'SUCCESS', 'FAILED', 'CANCELLED', 'REVERSED',
+    'NEW', 'PENDING', 'QUEUED', 'PROCESSING', 'RETRYING',
+  ]);
+  if (!transfer || typeof transfer !== 'object' || Array.isArray(transfer)
+    || String(transfer.id ?? '') !== String(transferId)
+    || typeof transfer.reference !== 'string' || !transfer.reference.trim()
+    || !Number.isFinite(Number(transfer.amount)) || Number(transfer.amount) <= 0
+    || typeof transfer.currency !== 'string' || !/^[A-Z]{3}$/i.test(transfer.currency)
+    || typeof transfer.status !== 'string'
+    || !validStatuses.has(transfer.status.trim().toUpperCase())) {
+    throw new FlutterwaveRequestError('Flutterwave returned an invalid transfer verification response', { outcomeUnknown: true });
+  }
+  return transfer;
 };
 
 export const normalizeFlutterwaveTransferStatus = (status) => {
