@@ -66,6 +66,10 @@ const reconciliationEventWhere = (provider, withdrawalId) => ({
     providerEventId: withdrawalReconciliationEventId(withdrawalId),
   },
 });
+const reconciliationEventFilter = (provider, withdrawalId) => ({
+  provider,
+  providerEventId: withdrawalReconciliationEventId(withdrawalId),
+});
 const retryDelayForAttempt = (attempts) => withdrawalReconciliationRetryDelaysMs[
   Math.min(Math.max(attempts - 1, 0), withdrawalReconciliationRetryDelaysMs.length - 1)
 ];
@@ -100,7 +104,7 @@ const ensureWithdrawalReconciliationEvent = async ({ withdrawal, transferId, now
   }
   if (event.processedAt) {
     await prisma.providerWebhookEvent.updateMany({
-      where: { ...where, processedAt: { not: null } },
+      where: { ...reconciliationEventFilter(withdrawal.provider, withdrawal.id), processedAt: { not: null } },
       data: {
         processedAt: null,
         processingStartedAt: null,
@@ -113,7 +117,7 @@ const ensureWithdrawalReconciliationEvent = async ({ withdrawal, transferId, now
   if (!event.transactionId || event.processedAt) {
     await prisma.providerWebhookEvent.updateMany({
       where: {
-        ...where,
+        ...reconciliationEventFilter(withdrawal.provider, withdrawal.id),
         OR: [{ transactionId: null }, { transactionId: String(transferId) }],
       },
       data: { transactionId: String(transferId) },
@@ -132,7 +136,7 @@ const claimWithdrawalReconciliationEvent = async ({ provider, withdrawalId, now 
   const leaseCutoff = new Date(now.getTime() - withdrawalReconciliationLeaseMs);
   const claimed = await prisma.providerWebhookEvent.updateMany({
     where: {
-      ...where,
+      ...reconciliationEventFilter(provider, withdrawalId),
       processedAt: null,
       attempts: { lt: withdrawalReconciliationMaxAttempts },
       OR: [
@@ -166,7 +170,7 @@ const releaseWithdrawalReconciliationClaim = async ({ provider, withdrawalId, to
   const retryAt = new Date(now.getTime() + retryDelayForAttempt(attempts));
   const updated = await prisma.providerWebhookEvent.updateMany({
     where: {
-      ...reconciliationEventWhere(provider, withdrawalId),
+      ...reconciliationEventFilter(provider, withdrawalId),
       claimToken: token,
       processedAt: null,
     },
@@ -184,7 +188,7 @@ const releaseWithdrawalReconciliationClaim = async ({ provider, withdrawalId, to
 const completeWithdrawalReconciliation = async ({ provider, withdrawalId, token }) => {
   const updated = await prisma.providerWebhookEvent.updateMany({
     where: {
-      ...reconciliationEventWhere(provider, withdrawalId),
+      ...reconciliationEventFilter(provider, withdrawalId),
       claimToken: token,
       processedAt: null,
     },
@@ -274,10 +278,8 @@ const resolveFinalizedWithdrawalReconciliationEvents = async (limit) => {
         const eventStore = transaction.providerWebhookEvent ?? prisma.providerWebhookEvent;
         await eventStore.updateMany({
           where: {
-            provider_providerEventId: {
-              provider: event.provider,
-              providerEventId: event.providerEventId,
-            },
+            provider: event.provider,
+            providerEventId: event.providerEventId,
             processedAt: null,
             OR: [
               { processingStartedAt: null },

@@ -294,6 +294,9 @@ beforeEach(() => {
   });
   mockPrisma.providerWebhookEvent.findUnique.mockImplementation(async () => activeReconciliationEvent);
   mockPrisma.providerWebhookEvent.updateMany.mockImplementation(async ({ where, data }) => {
+    if (Object.hasOwn(where, 'provider_providerEventId')) {
+      throw new Error('updateMany must use scalar provider and providerEventId filters');
+    }
     if (!activeReconciliationEvent) return { count: 0 };
     if (where.claimToken && activeReconciliationEvent.claimToken !== where.claimToken) return { count: 0 };
     if (where.processedAt === null && activeReconciliationEvent.processedAt) return { count: 0 };
@@ -1490,6 +1493,31 @@ test.each([
   expect(tx.payout.update).not.toHaveBeenCalled();
   expect(tx.withdrawal.update).not.toHaveBeenCalled();
   expect(tx.financialLedgerEntry.create).not.toHaveBeenCalled();
+});
+
+test('reconciliation updateMany calls use scalar Prisma event filters', async () => {
+  setupFlutterwaveOutcome({
+    transfer: {
+      id: 12345,
+      reference: 'lj_wd_withdrawal-1',
+      status: 'SUCCESSFUL',
+      amount: 1000,
+      currency: 'USD',
+    },
+    attemptReference: '12345',
+  });
+
+  await expect(reconcileWithdrawal(withdrawalId)).resolves.toMatchObject({ status: 'SUCCESSFUL' });
+
+  const updates = mockPrisma.providerWebhookEvent.updateMany.mock.calls.map(([args]) => args);
+  expect(updates.length).toBeGreaterThan(0);
+  for (const { where } of updates) {
+    expect(where).not.toHaveProperty('provider_providerEventId');
+    expect(where).toMatchObject({
+      provider: 'FLUTTERWAVE',
+      providerEventId: 'withdrawal-reconciliation:withdrawal-1',
+    });
+  }
 });
 
 test('finalized recovery leaves an event incomplete while its lease is active', async () => {
